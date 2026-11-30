@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
-import { laplacianVariance, evaluateQuality, analyzeQuality } from '../src/imageQuality';
+import { laplacianVariance, evaluateQuality, analyzeQuality } from '../src/image/imageQuality';
 
 const sample = (name: string): Buffer => fs.readFileSync(path.join(__dirname, '..', 'test-images', name));
 

@@ -1,11 +1,11 @@
 /**
- * Unit tests for reading the AI quality model's answer.
+ * Unit tests for reading the AI quality model's answer (src/aiQuality/verdict.ts).
  * Run with `npm test`. No network or keys needed (the model is not called).
  */
 
 import test from 'node:test';
 import assert from 'node:assert';
-import { parseVerdict, isContentFilterError } from '../src/llmQuality';
+import { parseVerdict, isContentFilterError } from '../src/aiQuality/verdict';
 
 test('reads an "acceptable" answer', () => {
   const v = parseVerdict('{"acceptable":true,"problems":[],"reason":"Sharp, clean photo."}');
@@ -37,5 +37,7 @@ test('throws on JSON with the wrong shape', () => {
 
 test('recognises an Azure content filter error', () => {
   assert.strictEqual(isContentFilterError({ status: 400, code: 'content_filter' }), true);
+  // The code Azure's v1 API actually returned for a refused input image (2026-11-30).
+  assert.strictEqual(isContentFilterError({ status: 400, code: 'content_policy_violation' }), true);
   assert.strictEqual(isContentFilterError({ status: 400, code: 'invalid_image' }), false);
 });

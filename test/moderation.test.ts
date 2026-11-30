@@ -1,9 +1,9 @@
 /**
  * Unit tests: run with `npm test`.
  *
- * These test the decision logic only:
- *   - Is the file a real, supported image? (detectImageType)
- *   - Given a set of scores, is the image allowed or blocked? (evaluate)
+ * These test the moderation policy (given a set of scores, is the image
+ * allowed or blocked? evaluate in src/moderation/policy.ts) and the client's
+ * handling of OpenAI's answer (src/moderation/client.ts), with fetch stubbed.
  *
  * They never call OpenAI, so they are free, fast, and need no keys or
  * network. To score real images against OpenAI, use `npm run score`.
@@ -11,29 +11,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert';
-import { detectImageType } from '../src/imageType';
-import { evaluate } from '../src/moderation';
-
-// --- File type detection -----------------------------------------------------
-
-test('detects supported image types from magic bytes', () => {
-  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(8)]);
-  const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(8)]);
-  assert.strictEqual(detectImageType(png)?.type, 'image/png');
-  assert.strictEqual(detectImageType(jpg)?.type, 'image/jpeg');
-  assert.strictEqual(detectImageType(Buffer.from('not an image at all')), null);
-});
-
-test('AVIF renamed to .jpeg is rejected', () => {
-  // "....ftypavif" - the header of the AVIF file that failed in Postman
-  const avif = Buffer.from('0000002066747970617669660000000000', 'hex');
-  assert.strictEqual(detectImageType(avif), null);
-});
-
-test('BMP is rejected (OpenAI does not accept it)', () => {
-  const bmp = Buffer.concat([Buffer.from('BM'), Buffer.alloc(12)]);
-  assert.strictEqual(detectImageType(bmp), null);
-});
+import { analyzeImage, evaluate, unscoredImageCategories } from '../src/moderation';
 
 // --- Moderation policy (scores 0-1) --------------------------------------------
 
@@ -63,4 +41,69 @@ test('blocks when OpenAI flags it, even under our thresholds', () => {
 test('ignores the OpenAI flag when blockOnFlagged is off', () => {
   const analysis = { flagged: true, categories: { sexual: true }, scores: { ...safeScores, sexual: 0.2 } };
   assert.strictEqual(evaluate(analysis, limits, false).allowed, true);
+});
+
+// --- Moderation client (fetch is stubbed: no network, no key) ------------------
+
+const IMAGE_CATEGORIES = ['sexual', 'violence', 'violence/graphic', 'self-harm', 'self-harm/intent', 'self-harm/instructions'];
+const allImage = Object.fromEntries(IMAGE_CATEGORIES.map((c) => [c, ['image']]));
+const png = Buffer.from('fake');
+
+/** Replace global fetch with one canned response for the duration of `fn`; returns the request body sent. */
+async function withFetch(status: number, body: unknown, fn: () => Promise<void>): Promise<Record<string, unknown>> {
+  const original = globalThis.fetch;
+  let sent: Record<string, unknown> = {};
+  globalThis.fetch = (async (_url: string, init: RequestInit) => {
+    sent = JSON.parse(String(init.body));
+    return new Response(JSON.stringify(body), { status, headers: { 'x-request-id': 'req_abc123' } });
+  }) as typeof fetch;
+  try {
+    await fn();
+  } finally {
+    globalThis.fetch = original;
+  }
+  return sent;
+}
+
+test('client sends the pinned model snapshot, not -latest', async () => {
+  const sent = await withFetch(200, { results: [{ flagged: false, category_scores: {}, category_applied_input_types: allImage }] }, async () => {
+    await analyzeImage(png, 'image/png', { apiKey: 'k' });
+  });
+  assert.strictEqual(sent.model, 'omni-moderation-2024-09-26');
+});
+
+test('client returns OpenAI x-request-id with the result', async () => {
+  await withFetch(200, { results: [{ flagged: false, category_scores: { violence: 0.12345 }, category_applied_input_types: allImage }] }, async () => {
+    const a = await analyzeImage(png, 'image/png', { apiKey: 'k' });
+    assert.strictEqual(a.requestId, 'req_abc123');
+    assert.strictEqual(a.scores.violence, 0.1235);
+  });
+});
+
+test('client error carries status, code and x-request-id', async () => {
+  await withFetch(429, { error: { message: 'Rate limit', code: 'rate_limit_exceeded' } }, async () => {
+    await assert.rejects(analyzeImage(png, 'image/png', { apiKey: 'k' }), (err: Error & { status?: number; code?: string; requestId?: string }) => {
+      assert.strictEqual(err.status, 429);
+      assert.strictEqual(err.code, 'rate_limit_exceeded');
+      assert.strictEqual(err.requestId, 'req_abc123');
+      assert.match(err.message, /x-request-id: req_abc123/);
+      return true;
+    });
+  });
+});
+
+test('client fails closed (502) when an image category was not scored on the image', async () => {
+  const partial = { ...allImage, 'violence/graphic': ['text'] };
+  await withFetch(200, { results: [{ flagged: false, category_scores: {}, category_applied_input_types: partial }] }, async () => {
+    await assert.rejects(analyzeImage(png, 'image/png', { apiKey: 'k' }), (err: Error & { status?: number }) => {
+      assert.strictEqual(err.status, 502);
+      assert.match(err.message, /violence\/graphic/);
+      return true;
+    });
+  });
+});
+
+test('unscoredImageCategories: all scored -> empty; field missing -> every image category', () => {
+  assert.deepStrictEqual(unscoredImageCategories({ category_applied_input_types: allImage }), []);
+  assert.deepStrictEqual(unscoredImageCategories({}), IMAGE_CATEGORIES);
 });

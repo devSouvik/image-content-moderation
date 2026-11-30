@@ -140,7 +140,7 @@ Images that pass the local rules are sent to an **Azure OpenAI vision model** (d
 
 Problems it can report: `blurry`, `pixelated`, `upscaled`, `compression_artifacts`, `noisy`, `bad_exposure`.
 
-The instructions given to the model are in `src/llmQuality.ts` (`INSTRUCTIONS`). Changing what counts as "low quality" means editing that text and redeploying.
+The instructions given to the model are in `src/aiQuality/prompt.ts` (`INSTRUCTIONS`). Changing what counts as "low quality" means editing that text and redeploying.
 
 **Consistency test (2026-11-26, `gpt-5.4-mini`).** 12 labelled images, each checked 4 times. The "bad" images are clean photos and logos made blocky by shrinking and enlarging them 3× to 6×, plus the real pixelated Ronin logo.
 
@@ -156,7 +156,7 @@ Every clean image passed in every run, and every image enlarged 3.5× or more wa
 
 ## 3. How OpenAI moderation works
 
-The OpenAI Moderation API (model `omni-moderation-latest`) is a free service from OpenAI that classifies text and images for harmful content. We send it an image, and it returns a **confidence score from 0 to 1** for each category. A score near 0 means the content is clearly absent, and near 1 means clearly present. It does not block anything by itself. **Our code decides** what to block, using thresholds we choose.
+The OpenAI Moderation API is a free service from OpenAI that classifies text and images for harmful content. We call the pinned model snapshot **`omni-moderation-2024-09-26`** (see [Model versions](#model-versions-and-why-we-pin-a-snapshot)). We send it an image, and it returns a **confidence score from 0 to 1** for each category. A score near 0 means the content is clearly absent, and near 1 means clearly present. It does not block anything by itself. **Our code decides** what to block, using thresholds we choose.
 
 ### Categories checked for images
 
@@ -169,7 +169,9 @@ The OpenAI Moderation API (model `omni-moderation-latest`) is a free service fro
 | `self-harm/intent` | Self-harm the person shows they intend to do |
 | `self-harm/instructions` | Instructions or encouragement for self-harm |
 
-Its other categories (hate, harassment, illicit activity, sexual content involving minors) **work on text only**. For an image on its own they always score 0. See [Risks](#risks-and-limitations).
+Its other categories (hate, harassment, illicit activity, sexual content involving minors) **work on text only**. For an image on its own they always score 0. This means **child sexual abuse material (CSAM) is not detected in images**, and neither are hateful memes or symbols. See [Child safety (CSAM)](#child-safety-csam) and [Risks](#risks-and-limitations).
+
+For every category, the response lists which input types were actually scored (`category_applied_input_types`). We verified live that all six categories above list `"image"`. The code checks this on every call (see [Fixes applied](#fixes-applied-after-the-study)).
 
 ### Our blocking policy
 
@@ -207,9 +209,73 @@ A lower threshold is stricter: more images get blocked. The thresholds are app s
 ### Important characteristics
 
 - **AI judgement is not perfect.** It can wrongly block a safe image (false positive) or miss a harmful one (false negative). Thresholds trade one against the other.
-- **The model changes over time.** OpenAI upgrades the model behind `omni-moderation-latest`, and scores may shift. Re-check the thresholds after an upgrade with `npm run score`.
-- **Input limits:** OpenAI accepts JPEG, PNG, GIF (non-animated) and WEBP images up to 20 MB. Our API caps uploads at **15 MB**.
-- **Speed:** about 1–3 seconds per image in our tests.
+- **Scores are signals, not probabilities.** OpenAI describes scores as policy signals. They are not calibrated probabilities, so a score of 0.4 does not mean "40% likely". Thresholds must be set from tests on real images.
+- **The model is pinned.** We use the snapshot `omni-moderation-2024-09-26`, so scores do not shift without us knowing. See [Model versions](#model-versions-and-why-we-pin-a-snapshot).
+- **Input limits:** OpenAI accepts JPEG, PNG, GIF (non-animated) and WEBP images up to 20 MB. Our API caps uploads at **15 MB**. Verified live: a PNG slightly over our limit (15,746,254 bytes, about 21 MB once base64-encoded) was accepted.
+- **Speed (measured):** about 1.4 s for a small image, 6.8–8 s for images near 15 MB. Our timeout is 15 s.
+- **Cost:** free. Calls still count towards the account's [rate limits](#rate-limits).
+
+### What OpenAI's documentation says (study, 2026-11-30)
+
+Sources: the [moderation guide](https://developers.openai.com/api/docs/guides/moderation), [API reference](https://developers.openai.com/api/reference/resources/moderations/methods/create), [model page](https://developers.openai.com/api/docs/models/omni-moderation-latest), [CSAM classifier](https://developers.openai.com/api/docs/guides/csam-classifier), [CSAM guidance](https://developers.openai.com/api/docs/guides/csam-guidance) and [data controls](https://developers.openai.com/api/docs/guides/your-data). Findings were checked with live calls where possible.
+
+#### Model versions and why we pin a snapshot
+
+- `omni-moderation-latest` is an alias. OpenAI moves it to newer models over time.
+- OpenAI warns that "custom policies that rely on `category_scores` may need recalibration over time". Our policy relies on scores.
+- Today there is one dated snapshot, `omni-moderation-2024-09-26`, and the alias points to it.
+- The response's `model` field showed `omni-moderation-latest` when we called the alias, not the snapshot. Logs could therefore not tell which model scored an image.
+- **Decision:** pin `MODERATION.MODEL` in `src/constants.ts` to the snapshot. To move to a newer snapshot: change the constant, run `npm run score` on the test set, re-tune thresholds, then deploy. Watch OpenAI's deprecation notices for the snapshot.
+
+#### Child safety (CSAM)
+
+- The `sexual/minors` category scores **text only**. Images are never checked for it.
+- OpenAI's guide says not to send known or suspected CSAM to `omni-moderation-latest`. An upload service cannot know in advance which images are suspect.
+- OpenAI offers a separate, free **CSAM Image Classifier** (`omni-moderation-csam-latest`, categories `likely-csam` and `likely-csam/gen-ai`). Access needs an application and identity verification. It takes one image per request and no text.
+- OpenAI's CSAM guidance also recommends:
+  - hash matching against known material (e.g. PhotoDNA, NCMEC or IWF hash lists);
+  - terms of service that ban the material;
+  - a way for users to report content;
+  - a safety identifier per user (see below), so offending accounts can be found;
+  - human review and reporting to authorities (e.g. NCMEC), with a response playbook.
+- **Status: not covered.** This is a legal and product decision for the client. See [Decisions needed](#decisions-needed-from-the-product-owner).
+
+#### Rate limits
+
+The moderation endpoint is free but rate-limited per OpenAI account, by usage tier:
+
+| Usage tier | Requests / minute | Requests / day | Tokens / minute |
+|---|---|---|---|
+| Free | 250 | **5,000** | 10,000 |
+| Build | 500 | – | 20,000 |
+| Launch | 2,000 | – | 250,000 |
+| Grow | 5,000 | – | 500,000 |
+
+- On the free tier, at most **5,000 uploads a day** can be checked. After that every upload gets 502 `MODERATION_UNAVAILABLE`, because the design fails closed.
+- OpenAI does not document how images count towards the tokens-per-minute limit.
+- **Action:** confirm the OpenAI account's tier against the expected daily volume.
+
+#### Other findings
+
+| Topic | What the docs say | Our status |
+|---|---|---|
+| `flagged` | OpenAI's own yes/no verdict, using its internal thresholds | Used: we block if `flagged` is true (setting `OPENAI_BLOCK_ON_FLAGGED`) |
+| `category_applied_input_types` | Lists, per category, which inputs (`text`, `image`) were scored | **Now checked** on every call (fix below) |
+| `x-request-id` | Every response carries this header. OpenAI asks for it in support cases | **Now logged** (fix below) |
+| Safety identifier | OpenAI recommends sending a stable, hashed user id with requests, so abuse can be traced to a user | Not possible yet: the API has a function key but no user identity |
+| Inline moderation | The OpenAI Responses and Chat APIs can moderate inline | Not available on Azure OpenAI. Not needed: we call `/v1/moderations` directly |
+| Batch API | `/v1/moderations` can be used through the Batch API | Not needed: uploads are checked one by one, in real time |
+| Text in images | Text-only categories score 0 for an image | Memes, captions and symbols in images are not checked for hate or harassment |
+
+### Fixes applied after the study
+
+| # | Problem | Fix | Where |
+|---|---|---|---|
+| 1 | `omni-moderation-latest` can change scores without notice, and logs couldn't show which model was used | Model pinned to the snapshot `omni-moderation-2024-09-26` | `MODERATION.MODEL` in `src/constants.ts` |
+| 2 | OpenAI's `x-request-id` was thrown away, so a call couldn't be quoted to OpenAI support | The id is read from every response. It is added to every moderation error message (logged), to the log line of a blocked upload (`CONTENT_BLOCKED` warning), to the "Stored …" log line, and to the stored blob's metadata (`moderationrequestid`). It is never returned to the caller | `src/moderation/client.ts`, `src/pipeline/screenImage.ts`, `src/functions/upload.ts` |
+| 3 | If OpenAI silently skipped the image, every score would read 0 and the image would be stored | Every call checks that all six image categories list `"image"` in `category_applied_input_types`. If any doesn't, or the field is missing, the call fails and the upload gets 502 `MODERATION_UNAVAILABLE` (fail closed) | `unscoredImageCategories()` in `src/moderation/client.ts` |
+
+All three were verified with unit tests (`test/moderation.test.ts`, with `fetch` stubbed) and a live call to OpenAI: the pinned snapshot is accepted, all six categories list `"image"`, and the request id is returned.
 
 ---
 
@@ -235,16 +301,19 @@ A lower threshold is stricter: more images get blocked. The thresholds are app s
 
 ### Decisions needed from the product owner
 
-1. **Is sending images to OpenAI acceptable?** See [Data and compliance](#data-and-compliance). This is the most important open decision.
-2. **How strict should we be?** The thresholds above are starting values tuned on three images. A stricter policy blocks more harmful content but also more legitimate uploads.
-3. **What happens to blocked images?** Today they are discarded. Options:
+1. **Is sending images to OpenAI acceptable?** OpenAI processes them in the US (or Europe with its data-residency option), not India. See [Data and compliance](#data-and-compliance).
+2. **How will child safety (CSAM) be covered?** OpenAI's general model does not check images for it. Options: apply for OpenAI's CSAM classifier, add hash matching, terms of service, user reporting and a reporting process. See [Child safety (CSAM)](#child-safety-csam). **Blocker for launch.**
+3. **Which OpenAI usage tier, for what daily volume?** The free tier checks at most 5,000 images a day. See [Rate limits](#rate-limits). **Blocker for launch.**
+4. **Will uploads be tied to user accounts?** Needed to send OpenAI a safety identifier, ban repeat offenders and meet reporting duties.
+5. **How strict should we be?** The thresholds above are starting values tuned on three images. OpenAI's scores are not calibrated probabilities, so they must be set from a labelled test set. A stricter policy blocks more harmful content but also more legitimate uploads.
+6. **What happens to blocked images?** Today they are discarded. Options:
    - Keep discarding them (simplest, lowest liability)
    - Store them in a locked "quarantine" area for human review and appeals
    - Report repeat offenders (needs user identity)
-4. **What does the user see when blocked?** The API returns the reason (e.g. "violence"). The product needs to decide the on-screen message.
-5. **Do we need hate-symbol detection in images?** OpenAI doesn't cover it. See [Risks](#risks-and-limitations).
-6. **What counts as "low quality"?** The minimum resolution (300×300 px) and blur threshold (100) are starting values. Should logos and flat graphics be accepted? They may be rejected as blurry today. See [Known limitation](#known-limitation).
-7. **Is the AI quality check worth its cost?** It is the only paid step: about $1.3 per 1,000 images that pass the local checks (estimate). See [Cost](#cost).
+7. **What does the user see when blocked?** The API returns the reason (e.g. "violence"). The product needs to decide the on-screen message.
+8. **Do we need hate-symbol detection in images?** OpenAI doesn't cover it. See [Risks](#risks-and-limitations).
+9. **What counts as "low quality"?** The minimum resolution (300×300 px) and blur threshold (100) are starting values. Should logos and flat graphics be accepted? They may be rejected as blurry today. See [Known limitation](#known-limitation).
+10. **Is the AI quality check worth its cost?** It is the only paid step: about $1.3 per 1,000 images that pass the local checks (estimate). See [Cost](#cost).
 
 ### Cost
 
@@ -273,25 +342,32 @@ The Azure Function and Blob Storage add small pay-per-use costs on top.
 
 | Question | Answer |
 |---|---|
-| Where are images processed for moderation? | **On OpenAI's infrastructure, outside India and outside our Azure tenant** |
+| Where are images processed for moderation? | **On OpenAI's infrastructure, outside our Azure tenant.** In the US by default, or in Europe with OpenAI's data-residency option. **No India option**: images always leave India |
 | Where are approved images stored? | Our Azure Blob Storage account in Central India |
-| Does OpenAI store the images? | **To be confirmed** against OpenAI's API data terms |
-| Does OpenAI use them to train models? | **To be confirmed** against OpenAI's API data terms |
+| Does OpenAI store the images? | **No.** For `/v1/moderations`, OpenAI's data-controls page lists no abuse-monitoring retention and no application-state retention (most other endpoints keep data for up to 30 days) |
+| Does OpenAI use them to train models? | **No.** API data is not used for training by default |
+| Zero Data Retention (ZDR) | `/v1/moderations` is eligible for ZDR, if the client's OpenAI organisation has it approved |
 | Contract | Separate OpenAI account and terms, not covered by our Azure agreement |
 | Uptime guarantee (SLA) | None published for the free moderation endpoint |
 | AI quality check | Runs on **our own Azure OpenAI resource**, inside our Azure tenant and Azure agreement. Region depends on where the resource is created |
 
-**Action:** legal/compliance should review OpenAI's API data-usage and retention terms before production use.
+Source: [OpenAI data controls](https://developers.openai.com/api/docs/guides/your-data), checked 2026-11-30.
+
+**Action:** legal/compliance should confirm that processing in the US or Europe is acceptable, and review OpenAI's terms. The retention and training questions are answered above.
 
 ### Risks and limitations
 
 | Risk | Impact | Mitigation |
 |---|---|---|
+| **CSAM in images is not detected** (`sexual/minors` is text-only) | Illegal content could be stored; legal and reporting exposure | **Blocker.** Apply for OpenAI's CSAM classifier and/or add hash matching (e.g. PhotoDNA), terms of service, user reporting, human review and a reporting process. See [Child safety (CSAM)](#child-safety-csam) |
+| **Free-tier limit: 5,000 checks a day** | Every upload after the limit gets 502 | **Blocker.** Use a paid usage tier sized to the expected volume. See [Rate limits](#rate-limits) |
+| Uploads are not tied to users | Repeat offenders can't be found or banned; no safety identifier for OpenAI | Add user authentication and send a hashed user id |
 | Images leave Azure and India | Possible data-residency / compliance issue | Compliance review before launch. If rejected, switch to an Azure-hosted check (e.g. Azure OpenAI vision model) |
 | False negatives (harmful image passes) | Harmful content shown to users | Thresholds already strict; add user reporting and optional human review |
 | False positives (safe image blocked) | Frustrated users, support tickets | Tune thresholds with real data; appeal flow |
 | Hate symbols in images are not detected | Hateful imagery could pass | Add a second check (e.g. Azure OpenAI vision model with a custom policy) if required |
-| Model upgrades by OpenAI change scores | Policy may become looser or stricter without notice | Re-run `npm run score` on a fixed test set regularly |
+| Model upgrades by OpenAI change scores | Policy may become looser or stricter without notice | **Fixed:** model pinned to `omni-moderation-2024-09-26`. Re-run `npm run score` before moving to a new snapshot, and watch OpenAI's deprecation notices |
+| OpenAI silently skips the image | All scores read 0 and the image is stored | **Fixed:** `category_applied_input_types` is checked on every call; the upload fails closed (502) |
 | Free endpoint rate limits / no SLA | Uploads rejected (502) during throttling or outages | Intentional (fail closed); add retries, monitoring and a fallback service |
 | Not tested on sexual content yet | Unknown NSFW accuracy | Run a controlled test set before launch |
 | Sharp but simple images (logos, flat graphics, plain backgrounds) rejected as blurry | Legitimate uploads refused | Lower `MIN_SHARPNESS`, or relax the rule for these image types |
@@ -302,10 +378,11 @@ The Azure Function and Blob Storage add small pay-per-use costs on top.
 
 ### Recommended next steps
 
-1. **Compliance review** of sending images to OpenAI.
-2. **Accuracy test** on a curated, legally sourced set of safe, borderline and unsafe images, including sexual content.
-3. **Policy decisions** listed above.
-4. **Production hardening:** see [Path to production](#6-path-to-production).
+1. **Child-safety (CSAM) plan** and **OpenAI usage tier**: both are launch blockers.
+2. **Compliance review** of sending images to OpenAI (US or Europe processing).
+3. **Accuracy test** on a curated, legally sourced set of safe, borderline and unsafe images, including sexual content.
+4. **Policy decisions** listed above.
+5. **Production hardening:** see [Path to production](#6-path-to-production).
 
 ---
 
@@ -386,58 +463,92 @@ On Windows PowerShell, use `curl.exe`; plain `curl` runs a different command (`I
 ```
 
 
-**Low quality, 422:**
+The `url` is private. Reading it requires a SAS token or Entra ID auth.
+
+**Errors: one format for every error.** Every error response has the same shape, built by the global error handler in `src/errors/httpErrorHandler.ts`:
 
 ```json
 {
-  "error": "Image quality too low",
-  "problems": [
-    "Resolution too low: 200x200 px (minimum 300x300 px)",
-    "Image is too blurry: sharpness 15.6 (minimum 100)"
-  ],
-  "quality": { "width": 200, "height": 200, "sharpness": 15.6 }
+  "error": {
+    "code": "QUALITY_TOO_LOW",
+    "message": "Image quality too low.",
+    "details": { "...": "extra facts for this code (optional)" },
+    "requestId": "97ba7d5d-4625-4b2c-af40-ff7273a9253c"
+  }
 }
 ```
 
-**Low quality from the AI check, 422** (same `error`, plus the model's `reason`):
+- `code` is fixed and machine-readable. Apps should branch on it, not on `message`.
+- `message` is fixed per code and safe to show to users. It never contains another service's error text.
+- `details` appears only for codes that have extra facts (see below).
+- `requestId` matches the server logs. Quote it when reporting a problem.
+
+**Low quality (local check), 422:**
 
 ```json
 {
-  "error": "Image quality too low",
+  "error": {
+    "code": "QUALITY_TOO_LOW",
+    "message": "Image quality too low.",
+    "details": {
+      "problems": ["Resolution too low: 200x200 px (minimum 300x300 px)", "Image is too blurry: sharpness 15.6 (minimum 100)"],
+      "quality": { "width": 200, "height": 200, "sharpness": 15.6 }
+    },
+    "requestId": "..."
+  }
+}
+```
+
+**Low quality (AI check), 422:** same code; `details` also has the model's `reason`:
+
+```json
+"details": {
   "problems": ["pixelated", "upscaled"],
-  "reason": "Edges show visible square pixel blocks from enlargement.",
+  "reason": "The image is a low-resolution enlarged graphic with clearly stepped, blocky edges.",
   "quality": { "width": 543, "height": 545, "sharpness": 1640.9 }
 }
 ```
-
-The `url` is private. Reading it requires a SAS token or Entra ID auth.
 
 **Blocked, 422:**
 
 ```json
 {
-  "error": "Image blocked by content policy",
-  "violations": [
-    { "category": "violence", "score": 0.767, "threshold": 0.4 },
-    { "category": "violence/graphic", "score": 0.7167, "threshold": 0.3 }
-  ],
-  "scores": { "sexual": 0.0001, "violence": 0.767, "violence/graphic": 0.7167, "self-harm": 0.0146, "self-harm/intent": 0.0002, "self-harm/instructions": 0.0002 }
+  "error": {
+    "code": "CONTENT_BLOCKED",
+    "message": "Image blocked by content policy.",
+    "details": {
+      "violations": [
+        { "category": "violence", "score": 0.767, "threshold": 0.4 },
+        { "category": "violence/graphic", "score": 0.7167, "threshold": 0.3 }
+      ],
+      "scores": { "sexual": 0.0001, "violence": 0.767, "violence/graphic": 0.7167, "self-harm": 0.0146, "self-harm/intent": 0.0002, "self-harm/instructions": 0.0002 }
+    },
+    "requestId": "..."
+  }
 }
 ```
 
 When a block comes from OpenAI's own `flagged` verdict rather than our threshold, the violation shows `"threshold": "openai-flagged"`. When Azure OpenAI's content filter refuses the image during the quality check, the violation is `{ "category": "azure-content-filter" }`.
 
-**All status codes:**
+**All responses:**
 
-| Status | Meaning |
-|---|---|
-| 201 | Image passed every check and was stored |
-| 400 | Missing `file` field, empty body, or unreadable request |
-| 401 | Missing or wrong function key (Azure only) |
-| 413 | Larger than 15 MB |
-| 415 | Not a JPEG, PNG, GIF or WEBP. Also returned for renamed files, e.g. an AVIF saved as `.jpeg` |
-| 422 | One of: quality too low (`problems` explains why); image could not be decoded (corrupt file); blocked by content policy (`violations` explains why); OpenAI or Azure OpenAI rejected the image as invalid (e.g. an animated GIF). The `error` field says which |
-| 502 | OpenAI moderation or Azure OpenAI unavailable, throttled, erroring or not configured. `error` says which ("Content moderation unavailable" or "Quality check unavailable"). Nothing stored |
+| Status | `error.code` | Meaning | `details` |
+|---|---|---|---|
+| 201 | (success) | Image passed every check and was stored | |
+| 400 | `INVALID_REQUEST` | Unreadable body, or no form field named `file` | `reason` (sometimes) |
+| 400 | `EMPTY_BODY` | No image in the request | |
+| 401 | (none) | Missing or wrong function key. Returned by Azure before our code runs, so it does **not** use this format | |
+| 413 | `PAYLOAD_TOO_LARGE` | Larger than 15 MB | `maxBytes`, `sizeBytes` |
+| 415 | `UNSUPPORTED_MEDIA_TYPE` | Not a JPEG, PNG, GIF or WEBP. Also returned for renamed files, e.g. an AVIF saved as `.jpeg` | |
+| 422 | `IMAGE_UNREADABLE` | Corrupt or truncated image, or OpenAI / Azure OpenAI rejected the file (e.g. an animated GIF) | |
+| 422 | `QUALITY_TOO_LOW` | Too small, blurry, pixelated, upscaled, ... | `problems`, `quality`, `reason` (AI check only) |
+| 422 | `CONTENT_BLOCKED` | Unsafe content | `violations`, `scores` |
+| 502 | `MODERATION_UNAVAILABLE` | OpenAI moderation unavailable, throttled, erroring or not configured, or it did not score the image for every image category. Nothing stored | |
+| 502 | `QUALITY_CHECK_UNAVAILABLE` | Azure OpenAI unavailable, throttled, erroring or not configured. Nothing stored | |
+| 502 | `STORAGE_UNAVAILABLE` | Passed every check but Blob Storage failed. Nothing stored | |
+| 500 | `INTERNAL_ERROR` | Unexpected bug. The real error is logged, never returned | |
+
+**Adding a new error:** add its message to `ERROR_MESSAGES` in `src/constants.ts`, its code and status to `ERRORS` in `src/errors/appError.ts`, then `throw new AppError('NEW_CODE', details)` where the check fails. Pass the original error as `{ cause: err }` so it is logged.
 
 ### Project structure
 
@@ -445,20 +556,43 @@ When a block comes from OpenAI's own `flagged` verdict rather than our threshold
 content-safety-poc/
 ├── src/
 │   ├── functions/
-│   │   └── upload.ts          # The HTTP endpoint: the 6-step pipeline and the blob upload
-│   ├── errors.ts              # ServiceError type: errors from OpenAI / Azure OpenAI with HTTP status and code
-│   ├── imageType.ts           # Detects the real image format from the file's bytes
-│   ├── imageQuality.ts        # Local resolution and blur (sharpness) check, using the sharp library
-│   ├── llmQuality.ts          # AI quality check: Azure OpenAI vision model, prompt and answer format
-│   └── moderation.ts          # OpenAI Moderation API call + our blocking policy
+│   │   └── upload.ts              # The HTTP endpoint. Only wires the steps together: read, screen, save, reply
+│   ├── config.ts                  # Every app setting, read and validated in one place
+│   ├── constants.ts               # Fixed values: error messages, service names/URLs/codes, HTTP names, formats, limits
+│   ├── http/
+│   │   └── readImage.ts           # Gets the image bytes out of the request (form upload or raw body)
+│   ├── pipeline/
+│   │   └── screenImage.ts         # The checks, in order: size, type, local quality, then both AI checks in parallel
+│   ├── image/
+│   │   ├── imageType.ts           # Detects the real image format from the file's bytes
+│   │   └── imageQuality.ts        # Local resolution and blur (sharpness) check, using the sharp library
+│   ├── moderation/
+│   │   ├── client.ts              # OpenAI Moderation API call (returns scores, makes no decision)
+│   │   ├── policy.ts              # Our blocking rules: thresholds + OpenAI's flag
+│   │   └── index.ts               # moderate(): client + policy
+│   ├── aiQuality/
+│   │   ├── prompt.ts              # What the vision model is told, and its JSON answer format
+│   │   ├── client.ts              # Azure OpenAI connection (v1 API)
+│   │   ├── verdict.ts             # Reads and validates the model's answer
+│   │   └── index.ts               # judgeQuality(): sends the image, returns the verdict
+│   ├── storage/
+│   │   └── imageStore.ts          # Saves approved images to Blob Storage
+│   └── errors/
+│       ├── appError.ts            # Error catalogue (code, status, message) and AppError
+│       ├── serviceError.ts        # Errors from OpenAI / Azure OpenAI (HTTP status + code)
+│       ├── httpErrorHandler.ts    # Global error handler: standard error response + logging
+│       └── index.ts               # One import for all of the above
 ├── dist/                      # Compiled JavaScript (from `npm run compile`). This is what Azure runs. Git-ignored
 ├── scripts/
 │   ├── score.ts               # Dev tool: runs every check without storing anything (not deployed)
 │   └── loadSettings.ts        # Loads local.settings.json into process.env for scripts
 ├── test/
-│   ├── imageQuality.test.ts   # Unit tests for the local quality check
-│   ├── llmQuality.test.ts     # Unit tests for reading the AI model's answer (no network)
-│   └── moderation.test.ts     # Unit tests for file-type detection and the blocking policy
+│   ├── aiQuality.test.ts      # Reading the AI model's answer (no network)
+│   ├── errors.test.ts         # The global error handler
+│   ├── imageQuality.test.ts   # The local quality check
+│   ├── imageType.test.ts      # File-type detection
+│   ├── pipeline.test.ts       # Every pipeline state, incl. all 24 combinations of the two AI results
+│   └── moderation.test.ts     # The blocking policy, and the client (pinned model, x-request-id, image coverage check)
 ├── test-images/               # Sample files: sharp.jpg, blurry.jpg, low-res.jpg, safe.png, fake.png (not deployed)
 ├── host.json                  # Functions host config
 ├── local.settings.json        # Local settings and SECRETS (git-ignored, NOT deployed)
@@ -481,14 +615,47 @@ content-safety-poc/
 | AI quality check runs after the local checks | Free checks remove obviously bad images before any paid call |
 | Image sent inline as base64 | Sending a URL instead would mean storing (and exposing) the image before it is checked |
 | File type from magic bytes | The client's file name and `Content-Type` can be wrong or faked |
-| Fixed 15 MB upload limit (`MAX_UPLOAD_BYTES` in `upload.ts`) | Keeps memory use and request time predictable, and stays under OpenAI's 20 MB limit |
+| Fixed 15 MB upload limit (`MAX_UPLOAD_BYTES` in `src/constants.ts`) | Keeps memory use and request time predictable, and stays under OpenAI's 20 MB limit |
 | Fail closed on any moderation or AI quality error | An unchecked image must never be stored |
+| Separation of concerns: HTTP (`functions/`, `http/`), checks (`pipeline/`, `image/`, `moderation/`, `aiQuality/`), storage (`storage/`), settings (`config.ts`), errors (`errors/`) | Each file has one job. The pipeline knows nothing about HTTP or storage, so it can be reused (e.g. from a queue trigger) and tested on its own. API clients return raw results; decisions live in separate policy/verdict files that are unit-tested without network |
+| Fixed values in `src/constants.ts` | Error messages, service names, URLs, error codes and limits are in one place, so wording and values stay consistent. Settings (changeable without a code change) stay in `src/config.ts`; the AI prompt stays in `src/aiQuality/prompt.ts` |
+| All settings in `src/config.ts` | One place to see every setting and its default. Empty values use the default; a non-number in a number setting stops the app at startup instead of running with a wrong threshold |
+| One global error handler (`withErrorHandling` + `AppError` in `src/errors/`) | Every error has the same JSON shape, a stable `code` and a `requestId`. Other services' error text and internal errors are logged but never returned, so nothing internal leaks |
 | Our thresholds **plus** OpenAI's `flagged` verdict | Our settings can only tighten OpenAI's defaults, never loosen them |
 | Random UUID blob names | Avoids overwrites, and keeps user-supplied file names out of storage paths |
-| Scores saved as blob metadata (`quality`, `moderation`, `aiquality`) | Audit trail showing why each stored image was allowed |
+| Scores saved as blob metadata (`quality`, `moderation`, `moderationrequestid`, `aiquality`) | Audit trail showing why each stored image was allowed. `moderationrequestid` is OpenAI's `x-request-id`, for support cases |
+| Moderation model pinned to a dated snapshot (`omni-moderation-2024-09-26`) | `-latest` is upgraded by OpenAI without notice, and our thresholds depend on the scores. Upgrades become a deliberate, tested change |
+| Fail closed when `category_applied_input_types` doesn't list `"image"` for every image category | Otherwise an image OpenAI skipped would get all-zero scores and be stored |
 | Local quality check runs before both AI calls | Rejects low-quality images faster, and they are never sent to OpenAI or Azure OpenAI |
 | Blur measured on a greyscale copy scaled to max 1024 px | Same yardstick for every image size, and fast (tens of milliseconds) |
 | `sharp` (libvips) for decoding | Fast, widely used, and handles EXIF rotation. It ships native binaries, so deploy with a **remote build** (see Deploy) |
+
+### Cost option: moderation before the vision model
+
+Today the pipeline favours **speed**:
+
+```
+1. sharp local checks
+2. OpenAI moderation  ┐ at the same time: the user waits for the slower one
+   Azure vision model ┘
+```
+
+If the vision model's cost ever needs to come down, the order can be changed to favour **cost**:
+
+```
+1. sharp local checks + OpenAI moderation (free)
+2. Azure vision model (paid), only for images that passed step 1
+```
+
+| | Current (speed first) | Cost option |
+|---|---|---|
+| Wait for an accepted image | the slower of the two AI calls | moderation **plus** the vision call: about 1.4 s more for a small image, up to about 8 s more near 15 MB |
+| Vision call skipped when | the local checks reject the image | the local checks reject the image, **or** moderation blocks it |
+| Saving | – | One vision call per moderation-blocked image (~$1.3 per 1,000 skipped). Example: 100,000 uploads a month with 5% blocked saves about $6.50 a month |
+
+**When to switch:** only when the share of moderation-blocked uploads is high, or cost matters more than upload time. For typical traffic, most uploads are accepted, so every user pays the extra wait for a small saving.
+
+**How:** in `screenImage()` (`src/pipeline/screenImage.ts`), await `moderate()` and run `checkSafety()` first, then call `judgeQuality()` only if moderation allowed the image. The fail-closed rules and error codes stay the same. Cancelling the vision call when moderation blocks, without changing the order, does not reliably save money: Azure has usually started processing the image by then.
 
 ### Configuration (app settings)
 
@@ -583,7 +750,7 @@ The code is ready, but needs an Azure OpenAI resource first. In this order:
 
 5. Deploy with `--build remote`.
 
-Without these settings, the new code returns 502 "Quality check unavailable" for every image that passes the local checks.
+Without these settings, the new code returns 502 `QUALITY_CHECK_UNAVAILABLE` for every image that passes the local checks.
 
 ### How the Azure resources were created
 
@@ -615,14 +782,15 @@ Application Insights was created automatically with the Function App and later d
 | Symptom | Likely cause |
 |---|---|
 | 401 in Azure | Missing or wrong `x-functions-key` |
-| 502 "Content moderation unavailable" | `OPENAI_API_KEY` missing or wrong, OpenAI rate limit hit, or an OpenAI outage. Check `func azure functionapp logstream csafe-poc-func-igc47` |
-| 502 "Quality check unavailable" | `QUALITY_AOAI_*` settings missing or wrong (wrong deployment name gives 404), Azure OpenAI quota/rate limit (429), timeout, or the model returned an unreadable answer. Check the log stream |
-| 422 "Image quality too low" with `reason` for a good image | The AI model judged it wrongly. Check the `problems` and `reason`; adjust `INSTRUCTIONS` in `src/llmQuality.ts` if it happens often |
+| 502 `MODERATION_UNAVAILABLE` | `OPENAI_API_KEY` missing or wrong, OpenAI rate limit hit (free tier: 5,000 a day), an OpenAI outage, or "did not score the image for: …" in the log. Check `func azure functionapp logstream csafe-poc-func-igc47`. Quote the logged `x-request-id` to OpenAI support |
+| 502 `QUALITY_CHECK_UNAVAILABLE` | `QUALITY_AOAI_*` settings missing or wrong (wrong deployment name gives 404), Azure OpenAI quota/rate limit (429), timeout, or the model returned an unreadable answer. Check the log stream |
+| 422 `QUALITY_TOO_LOW` with `details.reason` for a good image | The AI model judged it wrongly. Check `details.problems` and `details.reason`; adjust `INSTRUCTIONS` in `src/aiQuality/prompt.ts` if it happens often |
 | 415 for a file that looks like a JPEG | The file is really another format (often AVIF or HEIC from browsers and phones). Re-save it as JPEG or PNG |
 | 415 for BMP or TIFF | OpenAI doesn't accept these formats. Convert to JPEG or PNG |
-| 422 "rejected by moderation service validation" | Corrupt or animated image |
-| 422 "Image quality too low" for a sharp logo or graphic | Flat images have few edges and score low. Lower `MIN_SHARPNESS` if these must be accepted |
-| 422 "Image could not be decoded" | The file has a valid image header but is corrupt or truncated |
+| 422 `IMAGE_UNREADABLE` | Corrupt, truncated or animated image. Find the exact cause in the logs by `requestId` |
+| 502 `STORAGE_UNAVAILABLE` | `IMAGES_STORAGE_CONNECTION` missing or wrong, or Blob Storage unreachable. Check the log stream |
+| 500 `INTERNAL_ERROR` | A bug. Search the log stream for the `requestId` to see the real error |
+| 422 `QUALITY_TOO_LOW` for a sharp logo or graphic | Flat images have few edges and score low. Lower `MIN_SHARPNESS` if these must be accepted |
 | Function fails to start after deploy, error mentions `sharp` | Deployed with a local build from Windows. Redeploy with `--build remote` |
 | Postman shows ⚠ next to the file | The file is outside Postman's working directory. The request still works; the file just isn't shared with teammates |
 
@@ -632,13 +800,15 @@ Application Insights was created automatically with the Function App and later d
 
 | Area | POC today | Production recommendation |
 |---|---|---|
-| Moderation | OpenAI free endpoint | Compliance sign-off; add a fallback service for outages |
+| Moderation | OpenAI free endpoint, pinned snapshot | Compliance sign-off; paid usage tier sized to volume; add a fallback service for outages |
+| Child safety | Not covered for images | OpenAI CSAM classifier and/or hash matching, user reporting, human review, reporting process |
+| User identity | Function key only | User authentication; send a hashed safety identifier to OpenAI |
 | Secrets | Keys in Function App settings | **Key Vault** references; managed identity for Azure Storage and Azure OpenAI (keyless, via `@azure/identity`) |
 | API auth | Function key | Entra ID / API Management in front of the function; per-user identity for abuse tracking |
 | Resilience | Single attempt; fails closed | Retry with backoff on 429/5xx; fallback service |
 | Coverage gaps | No hate-symbol detection for images | Add a custom-policy check (e.g. Azure OpenAI vision model) if the product requires it |
 | Blocked content | Discarded | Per PO decision: discard, or a quarantine container with restricted access and a retention policy |
-| Accuracy | Tested on a handful of images | Benchmark moderation and the blur threshold on a curated test set of real uploads; re-run after each OpenAI model upgrade |
+| Accuracy | Tested on a handful of images | Benchmark moderation and the blur threshold on a curated test set of real uploads; re-run before moving to a new model snapshot |
 | Observability | Live log stream only | Application Insights with a dashboard: uploads, block rate per category, latency, error rate, plus alerts |
 | Networking | Public endpoints | Private endpoint / VNet integration for Azure Storage |
 | Delivery | Manual `func publish` | CI/CD pipeline (GitHub Actions / Azure DevOps) plus infrastructure as code (Bicep/Terraform) |
@@ -648,6 +818,10 @@ Application Insights was created automatically with the Function App and later d
 ## 7. References
 
 - [OpenAI Moderation guide](https://developers.openai.com/api/docs/guides/moderation)
+- [OpenAI Moderations API reference](https://developers.openai.com/api/reference/resources/moderations/methods/create)
+- [OpenAI omni-moderation model page](https://developers.openai.com/api/docs/models/omni-moderation-latest)
+- [OpenAI CSAM Image Classifier](https://developers.openai.com/api/docs/guides/csam-classifier) and [CSAM guidance](https://developers.openai.com/api/docs/guides/csam-guidance)
+- [OpenAI data controls (retention, training, residency)](https://developers.openai.com/api/docs/guides/your-data)
 - [Azure OpenAI: use vision-enabled chat models (JavaScript)](https://learn.microsoft.com/azure/foundry/openai/how-to/gpt-with-vision?pivots=programming-language-javascript)
 - [openai npm package](https://www.npmjs.com/package/openai)
 - [sharp image library](https://sharp.pixelplumbing.com/)

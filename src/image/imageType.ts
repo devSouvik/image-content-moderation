@@ -18,10 +18,12 @@
  * ============================================================================
  */
 
+import { IMAGE_FORMATS } from '../constants';
+
 /** A supported image format. */
 export interface ImageKind {
   /** The real MIME type. Sent to OpenAI and saved as the stored file's Content-Type. */
-  type: 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp';
+  type: (typeof IMAGE_FORMATS)[keyof typeof IMAGE_FORMATS]['type'];
   /** File extension used when naming the stored file. */
   ext: string;
 }
@@ -34,20 +36,19 @@ interface Signature extends ImageKind {
 /** Supported image formats and how to recognise each one. */
 const SIGNATURES: Signature[] = [
   // JPEG: always starts with the bytes FF D8 FF
-  { type: 'image/jpeg', ext: '.jpg', test: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  { ...IMAGE_FORMATS.jpeg, test: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
 
   // PNG: always starts with the same 8 bytes: 89 50 4E 47 0D 0A 1A 0A (".PNG....")
-  { type: 'image/png', ext: '.png', test: (b) => b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },
+  { ...IMAGE_FORMATS.png, test: (b) => b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },
 
   // GIF: starts with the text "GIF87a" or "GIF89a" (checking "GIF8" covers both)
-  { type: 'image/gif', ext: '.gif', test: (b) => b.subarray(0, 4).toString('ascii') === 'GIF8' },
+  { ...IMAGE_FORMATS.gif, test: (b) => b.subarray(0, 4).toString('ascii') === 'GIF8' },
 
   // WEBP: the text "RIFF", then 4 bytes giving the file size, then the text "WEBP"
-  { type: 'image/webp', ext: '.webp', test: (b) => b.subarray(0, 4).toString('ascii') === 'RIFF' && b.subarray(8, 12).toString('ascii') === 'WEBP' },
+  { ...IMAGE_FORMATS.webp, test: (b) => b.subarray(0, 4).toString('ascii') === 'RIFF' && b.subarray(8, 12).toString('ascii') === 'WEBP' },
 ];
 
-/** Human-readable list of supported formats, for error messages: "JPEG, PNG, GIF, WEBP". */
-export const SUPPORTED_FORMATS = SIGNATURES.map((s) => s.type.replace('image/', '').toUpperCase()).join(', ');
+export { SUPPORTED_FORMATS } from '../constants';
 
 /**
  * Identify an image's real format from its bytes.

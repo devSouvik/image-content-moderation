@@ -32,10 +32,10 @@ import './loadSettings';
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { detectImageType } from '../src/imageType';
-import { checkQuality } from '../src/imageQuality';
+import { detectImageType } from '../src/image/imageType';
+import { checkQuality } from '../src/image/imageQuality';
 import { moderate } from '../src/moderation';
-import { judgeQuality } from '../src/llmQuality';
+import { judgeQuality } from '../src/aiQuality';
 
 (async () => {
   const files = process.argv.slice(2);

@@ -32,9 +32,8 @@
  */
 
 import sharp from 'sharp';
-
-/** Read a setting by name (Azure app settings or local.settings.json). */
-const env = (name: string, fallback?: string): string | undefined => process.env[name] ?? fallback;
+import { config } from '../config';
+import { BLUR_ANALYSIS_SIZE } from '../constants';
 
 // ----------------------------------------------------------------------------
 // Quality settings: change these in the app settings, not in code
@@ -65,21 +64,9 @@ export interface QualityVerdict {
   problems: string[];
 }
 
-export const limits: QualityRules = {
-  /** Minimum width in pixels. */
-  minWidth: Number(env('MIN_IMAGE_WIDTH', '300')),
-  /** Minimum height in pixels. */
-  minHeight: Number(env('MIN_IMAGE_HEIGHT', '300')),
-  /**
-   * Minimum sharpness score. Images scoring below this are "blurry".
-   * HIGHER number = STRICTER (more images rejected as blurry).
-   * See the README for the scores our test images got.
-   */
-  minSharpness: Number(env('MIN_SHARPNESS', '100')),
-};
+/** The current rules, from the app settings (see src/config.ts). */
+export const limits: QualityRules = config.quality;
 
-/** Images are scaled down to this size (longer side) before measuring blur. */
-const ANALYSIS_SIZE = 1024;
 
 // ----------------------------------------------------------------------------
 // Blur measurement
@@ -133,11 +120,11 @@ export async function analyzeQuality (buffer: Buffer): Promise<Quality> {
   const width = meta.autoOrient?.width ?? meta.width ?? 0;
   const height = meta.autoOrient?.height ?? meta.height ?? 0;
 
-  // Greyscale copy, scaled so the longer side is at most ANALYSIS_SIZE
+  // Greyscale copy, scaled so the longer side is at most BLUR_ANALYSIS_SIZE
   // (small images are not enlarged), as raw 1-byte-per-pixel data.
   const { data, info } = await image
     .greyscale()
-    .resize(ANALYSIS_SIZE, ANALYSIS_SIZE, { fit: 'inside', withoutEnlargement: true })
+    .resize(BLUR_ANALYSIS_SIZE, BLUR_ANALYSIS_SIZE, { fit: 'inside', withoutEnlargement: true })
     .raw()
     .toBuffer({ resolveWithObject: true });
 
