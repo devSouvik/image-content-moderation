@@ -31,26 +31,51 @@
  * ============================================================================
  */
 
-const sharp = require('sharp');
+import sharp from 'sharp';
 
 /** Read a setting by name (Azure app settings or local.settings.json). */
-const env = (name, fallback) => process.env[name] ?? fallback;
+const env = (name: string, fallback?: string): string | undefined => process.env[name] ?? fallback;
 
 // ----------------------------------------------------------------------------
 // Quality settings: change these in the app settings, not in code
 // ----------------------------------------------------------------------------
 
-const limits = {
+/** Minimum resolution and sharpness an image must have. */
+export interface QualityRules {
+  minWidth: number;
+  minHeight: number;
+  minSharpness: number;
+}
+
+/** What analyzeQuality() measures. */
+export interface Quality {
+  /** Width as displayed (phone photos rotated by their EXIF orientation are measured upright). */
+  width: number;
+  /** Height as displayed. */
+  height: number;
+  /** The blur score, rounded to 1 decimal. */
+  sharpness: number;
+}
+
+/** Result of the quality rules. */
+export interface QualityVerdict {
+  /** true if the image passes every rule. */
+  ok: boolean;
+  /** A readable reason for each failed rule. */
+  problems: string[];
+}
+
+export const limits: QualityRules = {
   /** Minimum width in pixels. */
-  minWidth: Number(env('MIN_IMAGE_WIDTH', 300)),
+  minWidth: Number(env('MIN_IMAGE_WIDTH', '300')),
   /** Minimum height in pixels. */
-  minHeight: Number(env('MIN_IMAGE_HEIGHT', 300)),
+  minHeight: Number(env('MIN_IMAGE_HEIGHT', '300')),
   /**
    * Minimum sharpness score. Images scoring below this are "blurry".
    * HIGHER number = STRICTER (more images rejected as blurry).
    * See the README for the scores our test images got.
    */
-  minSharpness: Number(env('MIN_SHARPNESS', 100)),
+  minSharpness: Number(env('MIN_SHARPNESS', '100')),
 };
 
 /** Images are scaled down to this size (longer side) before measuring blur. */
@@ -68,12 +93,10 @@ const ANALYSIS_SIZE = 1024;
  * which is near 0 in smooth areas and large at sharp edges. The variance of
  * all these values is the score.
  *
- * @param {Uint8Array|Buffer} pixels  Greyscale pixels, one byte each, row by row.
- * @param {number} width
- * @param {number} height
- * @returns {number} Sharpness score (0 = completely flat; higher = sharper).
+ * @param pixels  Greyscale pixels, one byte each, row by row.
+ * @returns Sharpness score (0 = completely flat; higher = sharper).
  */
-function laplacianVariance (pixels, width, height) {
+export function laplacianVariance (pixels: Uint8Array, width: number, height: number): number {
   let sum = 0;
   let sumOfSquares = 0;
   let count = 0;
@@ -100,19 +123,15 @@ function laplacianVariance (pixels, width, height) {
 /**
  * Decode the image and measure its size and sharpness.
  *
- * @param {Buffer} buffer  The image bytes.
- * @returns {Promise<{width: number, height: number, sharpness: number}>}
- *          width, height  as the image is displayed (phone photos rotated by
- *                         their EXIF orientation are measured upright)
- *          sharpness      the blur score, rounded to 1 decimal
- * @throws {Error} If the file can't be decoded (corrupt or truncated image).
+ * @param buffer  The image bytes.
+ * @throws Error if the file can't be decoded (corrupt or truncated image).
  */
-async function analyzeQuality (buffer) {
+export async function analyzeQuality (buffer: Buffer): Promise<Quality> {
   const image = sharp(buffer).rotate(); // .rotate() with no angle = apply EXIF orientation
 
   const meta = await image.metadata();
-  const width = meta.autoOrient?.width ?? meta.width;
-  const height = meta.autoOrient?.height ?? meta.height;
+  const width = meta.autoOrient?.width ?? meta.width ?? 0;
+  const height = meta.autoOrient?.height ?? meta.height ?? 0;
 
   // Greyscale copy, scaled so the longer side is at most ANALYSIS_SIZE
   // (small images are not enlarged), as raw 1-byte-per-pixel data.
@@ -134,14 +153,11 @@ async function analyzeQuality (buffer) {
 /**
  * Decide whether the image's quality is acceptable.
  *
- * @param {{width: number, height: number, sharpness: number}} quality  The result of analyzeQuality().
- * @param {object} [rules]  Minimums to apply (defaults to the settings above).
- * @returns {{ok: boolean, problems: string[]}}
- *          ok        true if the image passes every rule
- *          problems  a readable reason for each failed rule
+ * @param quality  The result of analyzeQuality().
+ * @param rules    Minimums to apply (defaults to the settings above).
  */
-function evaluateQuality (quality, rules = limits) {
-  const problems = [];
+export function evaluateQuality (quality: Quality, rules: QualityRules = limits): QualityVerdict {
+  const problems: string[] = [];
 
   if (quality.width < rules.minWidth || quality.height < rules.minHeight) {
     problems.push(`Resolution too low: ${quality.width}x${quality.height} px (minimum ${rules.minWidth}x${rules.minHeight} px)`);
@@ -159,12 +175,10 @@ function evaluateQuality (quality, rules = limits) {
 
 /**
  * Measure the image (Step A) and apply the quality rules (Step B).
- * @param {Buffer} buffer  The image bytes.
- * @returns {Promise<{ok: boolean, problems: string[], quality: {width: number, height: number, sharpness: number}}>}
+ * @param buffer  The image bytes.
  */
-async function checkQuality (buffer) {
+export async function checkQuality (buffer: Buffer): Promise<QualityVerdict & { quality: Quality }> {
   const quality = await analyzeQuality(buffer);
   return { ...evaluateQuality(quality), quality };
 }
 
-module.exports = { checkQuality, analyzeQuality, evaluateQuality, laplacianVariance, limits };

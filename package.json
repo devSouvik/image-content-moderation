@@ -2,10 +2,15 @@
   "name": "content-safety-poc",
   "version": "1.0.0",
   "description": "Azure Function that screens images with the OpenAI Moderation API before uploading them to Blob Storage",
-  "main": "src/functions/*.js",
+  "main": "dist/functions/*.js",
   "scripts": {
+    "compile": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc",
+    "prestart": "npm run compile",
     "start": "func start",
-    "test": "node --test test/*.test.js"
+    "test": "tsc && node --import tsx --test test/*.test.ts",
+    "score": "tsx scripts/score.ts",
+    "deploy": "npm test && npm run compile && func azure functionapp publish csafe-poc-func-igc47 --build remote"
   },
   "dependencies": {
     "@azure/functions": "^4.7.0",
@@ -15,5 +20,10 @@
   },
   "engines": {
     "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
   }
 }

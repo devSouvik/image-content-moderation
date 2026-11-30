@@ -3,13 +3,13 @@
  * Run with `npm test`. No network or keys needed.
  */
 
-const test = require('node:test');
-const assert = require('node:assert');
-const fs = require('node:fs');
-const path = require('node:path');
-const { laplacianVariance, evaluateQuality, analyzeQuality } = require('../src/imageQuality');
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'node:fs';
+import path from 'node:path';
+import { laplacianVariance, evaluateQuality, analyzeQuality } from '../src/imageQuality';
 
-const sample = (name) => fs.readFileSync(path.join(__dirname, '..', 'test-images', name));
+const sample = (name: string): Buffer => fs.readFileSync(path.join(__dirname, '..', 'test-images', name));
 
 // Same defaults as the app.
 const rules = { minWidth: 300, minHeight: 300, minSharpness: 100 };

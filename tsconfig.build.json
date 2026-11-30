@@ -1,0 +1,12 @@
+{
+  // Compiles the app (src/) to JavaScript in dist/. This is what Azure runs.
+  // package.json "main" points at dist/functions/*.js.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": "src",
+    "outDir": "dist",
+    "sourceMap": true                // error stack traces point at the .ts lines
+  },
+  "include": ["src"]
+}

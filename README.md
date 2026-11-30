@@ -1,6 +1,6 @@
 # Image Upload with Automatic Content Moderation (POC)
 
-A proof of concept that lets users upload images and automatically rejects **low-quality** images (too small, blurry, pixelated or upscaled) and blocks **NSFW, violent or self-harm** images before they are stored. It runs on Azure Functions (Node.js) and Azure Blob Storage. Content is checked by the **OpenAI Moderation API**. Quality is checked locally and by an **Azure OpenAI vision model**.
+A proof of concept that lets users upload images and automatically rejects **low-quality** images (too small, blurry, pixelated or upscaled) and blocks **NSFW, violent or self-harm** images before they are stored. It is written in TypeScript and runs on Azure Functions (Node.js) and Azure Blob Storage. Content is checked by the **OpenAI Moderation API**. Quality is checked locally and by an **Azure OpenAI vision model**.
 
 **Status:** Working POC, deployed to Azure (resource group `souvik-rg-96`). Last verified on 2026-11-26.
 
@@ -140,7 +140,7 @@ Images that pass the local rules are sent to an **Azure OpenAI vision model** (d
 
 Problems it can report: `blurry`, `pixelated`, `upscaled`, `compression_artifacts`, `noisy`, `bad_exposure`.
 
-The instructions given to the model are in `src/llmQuality.js` (`INSTRUCTIONS`). Changing what counts as "low quality" means editing that text and redeploying.
+The instructions given to the model are in `src/llmQuality.ts` (`INSTRUCTIONS`). Changing what counts as "low quality" means editing that text and redeploying.
 
 **Consistency test (2026-11-26, `gpt-5.4-mini`).** 12 labelled images, each checked 4 times. The "bad" images are clean photos and logos made blocky by shrinking and enlarging them 3× to 6×, plus the real pixelated Ronin logo.
 
@@ -207,7 +207,7 @@ A lower threshold is stricter: more images get blocked. The thresholds are app s
 ### Important characteristics
 
 - **AI judgement is not perfect.** It can wrongly block a safe image (false positive) or miss a harmful one (false negative). Thresholds trade one against the other.
-- **The model changes over time.** OpenAI upgrades the model behind `omni-moderation-latest`, and scores may shift. Re-check the thresholds after an upgrade with `scripts/score.js`.
+- **The model changes over time.** OpenAI upgrades the model behind `omni-moderation-latest`, and scores may shift. Re-check the thresholds after an upgrade with `npm run score`.
 - **Input limits:** OpenAI accepts JPEG, PNG, GIF (non-animated) and WEBP images up to 20 MB. Our API caps uploads at **15 MB**.
 - **Speed:** about 1–3 seconds per image in our tests.
 
@@ -291,11 +291,11 @@ The Azure Function and Blob Storage add small pay-per-use costs on top.
 | False negatives (harmful image passes) | Harmful content shown to users | Thresholds already strict; add user reporting and optional human review |
 | False positives (safe image blocked) | Frustrated users, support tickets | Tune thresholds with real data; appeal flow |
 | Hate symbols in images are not detected | Hateful imagery could pass | Add a second check (e.g. Azure OpenAI vision model with a custom policy) if required |
-| Model upgrades by OpenAI change scores | Policy may become looser or stricter without notice | Re-run `scripts/score.js` on a fixed test set regularly |
+| Model upgrades by OpenAI change scores | Policy may become looser or stricter without notice | Re-run `npm run score` on a fixed test set regularly |
 | Free endpoint rate limits / no SLA | Uploads rejected (502) during throttling or outages | Intentional (fail closed); add retries, monitoring and a fallback service |
 | Not tested on sexual content yet | Unknown NSFW accuracy | Run a controlled test set before launch |
 | Sharp but simple images (logos, flat graphics, plain backgrounds) rejected as blurry | Legitimate uploads refused | Lower `MIN_SHARPNESS`, or relax the rule for these image types |
-| Blur threshold tuned on limited samples | Too strict or too lenient on real photos | Re-tune with real uploads using `scripts/score.js` |
+| Blur threshold tuned on limited samples | Too strict or too lenient on real photos | Re-tune with real uploads using `npm run score` |
 | AI quality check not yet tested | Unknown accuracy; could reject good images or accept bad ones | Test on sample images (sharp, blurry, pixelated, upscaled) before going live |
 | AI quality model gives slightly different answers on borderline images | The same image may pass once and fail once | `temperature: 0` reduces this; review borderline rejections |
 | Azure OpenAI's own content filter refuses some images | Treated as a content block (422) | Intended; the image is not stored |
@@ -445,28 +445,34 @@ When a block comes from OpenAI's own `flagged` verdict rather than our threshold
 content-safety-poc/
 ├── src/
 │   ├── functions/
-│   │   └── upload.js          # The HTTP endpoint: the 6-step pipeline and the blob upload
-│   ├── imageType.js           # Detects the real image format from the file's bytes
-│   ├── imageQuality.js        # Local resolution and blur (sharpness) check, using the sharp library
-│   ├── llmQuality.js          # AI quality check: Azure OpenAI vision model, prompt and answer format
-│   └── moderation.js          # OpenAI Moderation API call + our blocking policy
+│   │   └── upload.ts          # The HTTP endpoint: the 6-step pipeline and the blob upload
+│   ├── errors.ts              # ServiceError type: errors from OpenAI / Azure OpenAI with HTTP status and code
+│   ├── imageType.ts           # Detects the real image format from the file's bytes
+│   ├── imageQuality.ts        # Local resolution and blur (sharpness) check, using the sharp library
+│   ├── llmQuality.ts          # AI quality check: Azure OpenAI vision model, prompt and answer format
+│   └── moderation.ts          # OpenAI Moderation API call + our blocking policy
+├── dist/                      # Compiled JavaScript (from `npm run compile`). This is what Azure runs. Git-ignored
 ├── scripts/
-│   └── score.js               # Dev tool: runs every check without storing anything (not deployed)
+│   ├── score.ts               # Dev tool: runs every check without storing anything (not deployed)
+│   └── loadSettings.ts        # Loads local.settings.json into process.env for scripts
 ├── test/
-│   ├── imageQuality.test.js   # Unit tests for the local quality check
-│   ├── llmQuality.test.js     # Unit tests for reading the AI model's answer (no network)
-│   └── moderation.test.js     # Unit tests for file-type detection and the blocking policy
+│   ├── imageQuality.test.ts   # Unit tests for the local quality check
+│   ├── llmQuality.test.ts     # Unit tests for reading the AI model's answer (no network)
+│   └── moderation.test.ts     # Unit tests for file-type detection and the blocking policy
 ├── test-images/               # Sample files: sharp.jpg, blurry.jpg, low-res.jpg, safe.png, fake.png (not deployed)
 ├── host.json                  # Functions host config
 ├── local.settings.json        # Local settings and SECRETS (git-ignored, NOT deployed)
 ├── .funcignore                # Files excluded from deployment
-└── package.json
+├── tsconfig.json              # TypeScript settings; type-checks src, test and scripts (emits nothing)
+├── tsconfig.build.json        # Compiles src/ to dist/
+└── package.json               # "main": dist/functions/*.js
 ```
 
 ### Design decisions
 
 | Decision | Why |
 |---|---|
+| TypeScript, compiled to CommonJS in `dist/` | Type errors are caught before deploying. Azure runs the compiled JavaScript; `package.json` `main` points at `dist/functions/*.js`. Source maps make error stack traces show `.ts` line numbers |
 | Plain `fetch` for OpenAI moderation, instead of an SDK or axios | `fetch` is built into Node 18+, and the call is simple. Errors are handled explicitly by checking `res.ok` and keeping the HTTP status |
 | `openai` npm package for the quality check, using the Azure OpenAI **v1 API** (`OpenAI` client with `baseURL = <host>/openai/v1/`) | Microsoft documents this package for Azure OpenAI in JavaScript; the older `@azure/openai` package is retired. The `AzureOpenAI` class targets the older dated-version API and returns 404 on a `/openai/v1` endpoint. Any endpoint form from the portal works: only the host is used |
 | Moderation and AI quality calls run in parallel | The user waits for the slower call, not both added together. Trade-off: the quality call is still paid for when moderation blocks the image |
@@ -475,7 +481,7 @@ content-safety-poc/
 | AI quality check runs after the local checks | Free checks remove obviously bad images before any paid call |
 | Image sent inline as base64 | Sending a URL instead would mean storing (and exposing) the image before it is checked |
 | File type from magic bytes | The client's file name and `Content-Type` can be wrong or faked |
-| Fixed 15 MB upload limit (`MAX_UPLOAD_BYTES` in `upload.js`) | Keeps memory use and request time predictable, and stays under OpenAI's 20 MB limit |
+| Fixed 15 MB upload limit (`MAX_UPLOAD_BYTES` in `upload.ts`) | Keeps memory use and request time predictable, and stays under OpenAI's 20 MB limit |
 | Fail closed on any moderation or AI quality error | An unchecked image must never be stored |
 | Our thresholds **plus** OpenAI's `flagged` verdict | Our settings can only tighten OpenAI's defaults, never loosen them |
 | Random UUID blob names | Avoids overwrites, and keeps user-supplied file names out of storage paths |
@@ -515,8 +521,8 @@ Prerequisites: Node.js 20+ (tested on 24), Azure Functions Core Tools v4, Azure 
 
 ```bash
 npm install
-npm test          # unit tests: file type, quality check and blocking policy
-func start        # http://localhost:7071/api/upload (no function key needed locally)
+npm test          # type check, then unit tests: file type, quality checks and blocking policy
+npm start         # compiles to dist/, then runs func start: http://localhost:7071/api/upload (no key needed locally)
 ```
 
 `local.settings.json` must contain the settings above, plus `AzureWebJobsStorage` and `FUNCTIONS_WORKER_RUNTIME=node`. To get the storage connection string:
@@ -525,12 +531,16 @@ func start        # http://localhost:7071/api/upload (no function key needed loc
 az storage account show-connection-string -n csafepocigc47 -g souvik-rg-96 --query connectionString -o tsv
 ```
 
+After changing code while the host is running, stop it and run `npm start` again (or run `npm run compile`), because the host runs the compiled files in `dist/`.
+
+Other scripts: `npm run compile` (compile only), `npm run typecheck` (check types without compiling).
+
 Add your own OpenAI key as `OPENAI_API_KEY`, and the Azure OpenAI endpoint and key as `QUALITY_AOAI_ENDPOINT` and `QUALITY_AOAI_API_KEY`. **Never commit `local.settings.json`**, and never paste keys into chat or tickets.
 
 ### Score images and tune thresholds
 
 ```bash
-node scripts/score.js test-images/sharp.jpg path/to/other.jpg
+npm run score -- test-images/sharp.jpg path/to/other.jpg
 ```
 
 Each image goes through the same checks the endpoint uses. Nothing is uploaded or stored. The AI quality line costs one billed Azure OpenAI call per image:
@@ -545,8 +555,12 @@ blurry.jpg (image/jpeg, 40735 bytes)
 ### Deploy
 
 ```bash
-func azure functionapp publish csafe-poc-func-igc47 --javascript --build remote
+npm run deploy
 ```
+
+This runs the tests, compiles the TypeScript to `dist/`, then runs `func azure functionapp publish csafe-poc-func-igc47 --build remote`. The compiled `dist/` folder is uploaded with the source; Azure runs `dist/functions/*.js`.
+
+**Why the compile script is not called `build`:** during a remote build, Azure runs `npm install` and then `npm run build` if that script exists. Running `tsc` there fails (`sh: 1: tsc: Permission denied`). The code is already compiled locally, so the script is named `compile` and Azure skips that step. Don't rename it back to `build`.
 
 **Always use `--build remote`.** The `sharp` image library includes native binaries. A local build on Windows packages the Windows binaries, which crash on the Linux Function App. A remote build runs `npm install` on Linux in Azure.
 
@@ -558,7 +572,7 @@ The code is ready, but needs an Azure OpenAI resource first. In this order:
 
 1. Create an Azure OpenAI resource in `souvik-rg-96`, in a region that offers `gpt-5.4-mini`.
 2. Deploy the `gpt-5.4-mini` model in it. Note the deployment name.
-3. Add the three `QUALITY_AOAI_*` settings to `local.settings.json`, and test locally with `node scripts/score.js test-images/*.jpg`.
+3. Add the three `QUALITY_AOAI_*` settings to `local.settings.json`, and test locally with `npm run score -- test-images/*.jpg`.
 4. Add the same settings to the Function App:
 
    ```bash
@@ -603,7 +617,7 @@ Application Insights was created automatically with the Function App and later d
 | 401 in Azure | Missing or wrong `x-functions-key` |
 | 502 "Content moderation unavailable" | `OPENAI_API_KEY` missing or wrong, OpenAI rate limit hit, or an OpenAI outage. Check `func azure functionapp logstream csafe-poc-func-igc47` |
 | 502 "Quality check unavailable" | `QUALITY_AOAI_*` settings missing or wrong (wrong deployment name gives 404), Azure OpenAI quota/rate limit (429), timeout, or the model returned an unreadable answer. Check the log stream |
-| 422 "Image quality too low" with `reason` for a good image | The AI model judged it wrongly. Check the `problems` and `reason`; adjust `INSTRUCTIONS` in `src/llmQuality.js` if it happens often |
+| 422 "Image quality too low" with `reason` for a good image | The AI model judged it wrongly. Check the `problems` and `reason`; adjust `INSTRUCTIONS` in `src/llmQuality.ts` if it happens often |
 | 415 for a file that looks like a JPEG | The file is really another format (often AVIF or HEIC from browsers and phones). Re-save it as JPEG or PNG |
 | 415 for BMP or TIFF | OpenAI doesn't accept these formats. Convert to JPEG or PNG |
 | 422 "rejected by moderation service validation" | Corrupt or animated image |

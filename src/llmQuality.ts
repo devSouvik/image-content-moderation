@@ -4,7 +4,7 @@
  * ============================================================================
  *
  *  WHY THIS EXISTS
- *    The free local check (src/imageQuality.js) catches small and blurry
+ *    The free local check (src/imageQuality.ts) catches small and blurry
  *    images, but it can't see pixelation or images that were blown up from a
  *    tiny original (e.g. a 135 px logo stretched to 540 px still has sharp,
  *    blocky edges, so its blur score looks fine). A vision model can see these.
@@ -34,14 +34,14 @@
  *    would silently replace this app's key. A unique prefix avoids that.
  *
  *  ERRORS
- *    Any error is thrown to the caller (src/functions/upload.js), which
+ *    Any error is thrown to the caller (src/functions/upload.ts), which
  *    FAILS CLOSED: if this check can't run, the image is not stored.
  *    Errors keep the SDK's `.status` (HTTP code) and `.code` fields.
  *    Azure's own content filter can refuse to process an image; that error
  *    has code "content_filter" (see isContentFilterError below).
  *
  *  Package: "openai" on npm, the client Microsoft documents for Azure OpenAI
- *  in JavaScript (the older "@azure/openai" package is retired). For the v1
+ *  in JavaScript/TypeScript (the older "@azure/openai" package is retired). For the v1
  *  API, Microsoft's docs use its standard OpenAI client pointed at the Azure
  *  address (baseURL). The AzureOpenAI class is for the older dated-version
  *  API: it adds "/openai/deployments/..." to the URL, which gives 404 on a
@@ -49,16 +49,31 @@
  * ============================================================================
  */
 
-const { OpenAI } = require('openai');
+import OpenAI from 'openai';
+import type { ResponseFormatJSONSchema } from 'openai/resources/shared';
+import { serviceError, type ServiceError } from './errors';
 
-const env = (name, fallback) => process.env[name] || fallback;
+const env = (name: string, fallback?: string): string | undefined => process.env[name] || fallback;
 
 /** The problems the model may report. Fixed list, so results are easy to count and filter. */
-const PROBLEMS = ['blurry', 'pixelated', 'upscaled', 'compression_artifacts', 'noisy', 'bad_exposure'];
+export const PROBLEMS = ['blurry', 'pixelated', 'upscaled', 'compression_artifacts', 'noisy', 'bad_exposure'] as const;
+
+/** One problem the model can report. */
+export type Problem = (typeof PROBLEMS)[number];
+
+/** The model's verdict on one image. */
+export interface AiVerdict {
+  /** true if the image's technical quality is good enough to store. */
+  acceptable: boolean;
+  /** What is wrong with it (empty if acceptable). */
+  problems: Problem[];
+  /** One-sentence explanation from the model. */
+  reason: string;
+}
 
 /**
  * Instructions to the model. It judges TECHNICAL quality only. Whether the
- * image is safe is decided separately by OpenAI moderation (src/moderation.js).
+ * image is safe is decided separately by OpenAI moderation (src/moderation.ts).
  */
 //
 // Tuned on 2026-11-26 against a labelled set of 12 images (clean photos and
@@ -98,7 +113,7 @@ List every problem you found in "problems" (empty if acceptable). Give a one-sen
  * Field order matters: "edge_observation" comes first so the model looks
  * before it decides.
  */
-const RESPONSE_FORMAT = {
+const RESPONSE_FORMAT: ResponseFormatJSONSchema = {
   type: 'json_schema',
   json_schema: {
     name: 'image_quality',
@@ -121,8 +136,8 @@ const RESPONSE_FORMAT = {
  * Azure OpenAI client. Created on first use and reused by later requests
  * (faster than reconnecting each time).
  */
-let client;
-function getClient () {
+let client: OpenAI | undefined;
+function getClient (): OpenAI {
   if (!client) {
     const endpoint = env('QUALITY_AOAI_ENDPOINT');
     const apiKey = env('QUALITY_AOAI_API_KEY');
@@ -148,10 +163,10 @@ function getClient () {
  *   https://my-resource.cognitiveservices.azure.com/
  * Only the host part matters, so we keep that and add "/openai/v1/".
  *
- * @param {string} endpoint  The configured endpoint URL.
- * @returns {string}         e.g. "https://my-resource.openai.azure.com/openai/v1/"
+ * @param endpoint  The configured endpoint URL.
+ * @returns e.g. "https://my-resource.openai.azure.com/openai/v1/"
  */
-function v1BaseUrl (endpoint) {
+function v1BaseUrl (endpoint: string): string {
   return `${new URL(endpoint).origin}/openai/v1/`;
 }
 
@@ -159,13 +174,12 @@ function v1BaseUrl (endpoint) {
  * Read the model's JSON answer and check it has the expected shape.
  * Throws if the answer is missing or malformed (the caller then fails closed).
  *
- * @param {string} content  The model's reply text (JSON).
- * @returns {{acceptable: boolean, problems: string[], reason: string}}
+ * @param content  The model's reply text (JSON).
  */
-function parseVerdict (content) {
-  let data;
+export function parseVerdict (content: string | null | undefined): AiVerdict {
+  let data: { acceptable?: unknown; problems?: unknown; reason?: unknown };
   try {
-    data = JSON.parse(content);
+    data = JSON.parse(content ?? '');
   } catch {
     throw new Error('Quality model returned invalid JSON');
   }
@@ -174,24 +188,24 @@ function parseVerdict (content) {
   }
   return {
     acceptable: data.acceptable,
-    problems: data.problems.filter((p) => PROBLEMS.includes(p)),
+    problems: data.problems.filter((p): p is Problem => PROBLEMS.includes(p)),
     reason: String(data.reason || ''),
   };
 }
 
 /** True if Azure's content filter refused to process the image (or the answer). */
-const isContentFilterError = (err) => err?.code === 'content_filter';
+export const isContentFilterError = (err: unknown): boolean => (err as ServiceError | undefined)?.code === 'content_filter';
 
 /**
  * Ask the vision model whether the image's quality is good enough.
  *
- * @param {Buffer} buffer    The original image bytes (sent unchanged).
- * @param {string} mimeType  The real image type, e.g. "image/png".
- * @returns {Promise<{acceptable: boolean, problems: string[], reason: string, tokens?: number}>}
+ * @param buffer    The original image bytes (sent unchanged).
+ * @param mimeType  The real image type, e.g. "image/png".
+ * @returns The verdict, plus the tokens used (for cost tracking).
  */
-async function judgeQuality (buffer, mimeType) {
+export async function judgeQuality (buffer: Buffer, mimeType: string): Promise<AiVerdict & { tokens?: number }> {
   const completion = await getClient().chat.completions.create({
-    model: env('QUALITY_AOAI_DEPLOYMENT', 'gpt-5.4-mini'), // on Azure, "model" is the DEPLOYMENT name
+    model: env('QUALITY_AOAI_DEPLOYMENT') || 'gpt-5.4-mini', // on Azure, "model" is the DEPLOYMENT name
     temperature: 0, // same image, same answer as far as possible
     max_completion_tokens: 400, // the JSON answer is short; caps cost if the model rambles
                                 // (newer models reject the older "max_tokens" name)
@@ -216,12 +230,9 @@ async function judgeQuality (buffer, mimeType) {
 
   // Azure's content filter can also cut off the model's answer.
   if (choice?.finish_reason === 'content_filter') {
-    const err = new Error('Azure OpenAI content filter blocked the response');
-    err.code = 'content_filter';
-    throw err;
+    throw serviceError('Azure OpenAI content filter blocked the response', { code: 'content_filter' });
   }
 
   return { ...parseVerdict(choice?.message?.content), tokens: completion.usage?.total_tokens };
 }
 
-module.exports = { judgeQuality, parseVerdict, isContentFilterError, PROBLEMS };

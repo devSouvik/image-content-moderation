@@ -3,9 +3,9 @@
  * Run with `npm test`. No network or keys needed (the model is not called).
  */
 
-const test = require('node:test');
-const assert = require('node:assert');
-const { parseVerdict, isContentFilterError } = require('../src/llmQuality');
+import test from 'node:test';
+import assert from 'node:assert';
+import { parseVerdict, isContentFilterError } from '../src/llmQuality';
 
 test('reads an "acceptable" answer', () => {
   const v = parseVerdict('{"acceptable":true,"problems":[],"reason":"Sharp, clean photo."}');

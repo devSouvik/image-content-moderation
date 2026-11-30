@@ -31,13 +31,14 @@
  * ============================================================================
  */
 
-const { app } = require('@azure/functions');
-const { BlobServiceClient } = require('@azure/storage-blob');
-const { randomUUID } = require('node:crypto');
-const { detectImageType, SUPPORTED_FORMATS } = require('../imageType');
-const { checkQuality } = require('../imageQuality');
-const { moderate } = require('../moderation');
-const { judgeQuality, isContentFilterError } = require('../llmQuality');
+import { app, type HttpRequest, type HttpResponseInit, type InvocationContext } from '@azure/functions';
+import { BlobServiceClient, type ContainerClient } from '@azure/storage-blob';
+import { randomUUID } from 'node:crypto';
+import type { ServiceError } from '../errors';
+import { detectImageType, SUPPORTED_FORMATS } from '../imageType';
+import { checkQuality } from '../imageQuality';
+import { moderate } from '../moderation';
+import { judgeQuality, isContentFilterError } from '../llmQuality';
 
 // ----------------------------------------------------------------------------
 // Settings and shared objects (created once, when the function app starts)
@@ -48,7 +49,7 @@ const { judgeQuality, isContentFilterError } = require('../llmQuality');
  * In Azure, settings come from the Function App's "Environment variables".
  * Locally, they come from local.settings.json. Both appear as process.env.
  */
-const env = (name, fallback) => process.env[name] ?? fallback;
+const env = (name: string, fallback?: string): string | undefined => process.env[name] ?? fallback;
 
 /**
  * Largest upload this API accepts: a fixed 15 MB.
@@ -61,18 +62,25 @@ const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
  * Created on first use and then reused by every later request, which is
  * faster than reconnecting each time.
  */
-let containerClient;
-function getContainer () {
+let containerClient: ContainerClient | undefined;
+function getContainer (): ContainerClient {
   if (!containerClient) {
+    const connection = env('IMAGES_STORAGE_CONNECTION');
+    if (!connection) throw new Error('IMAGES_STORAGE_CONNECTION is not set');
     containerClient = BlobServiceClient
-      .fromConnectionString(env('IMAGES_STORAGE_CONNECTION'))
-      .getContainerClient(env('IMAGES_CONTAINER', 'images'));
+      .fromConnectionString(connection)
+      .getContainerClient(env('IMAGES_CONTAINER') || 'images');
   }
   return containerClient;
 }
 
 /** Build a JSON HTTP response: reply(404, { error: '...' }). */
-const reply = (status, jsonBody) => ({ status, jsonBody });
+const reply = (status: number, jsonBody: unknown): HttpResponseInit => ({ status, jsonBody });
+
+/** The uploaded image and its original file name, or an error message. */
+type ReadResult =
+  | { buffer: Buffer; originalName?: string | null }
+  | { error: string };
 
 // ----------------------------------------------------------------------------
 // Helpers
@@ -87,10 +95,9 @@ const reply = (status, jsonBody) => ({ status, jsonBody });
  *   2. The raw image bytes as the whole request body.
  *      Example: `curl --data-binary @photo.jpg "...?filename=photo.jpg"`
  *
- * @returns {Promise<{buffer?: Buffer, originalName?: string, error?: string}>}
- *          The image bytes and original file name, or an error message.
+ * @returns The image bytes and original file name, or an error message.
  */
-async function readImage (request) {
+async function readImage (request: HttpRequest): Promise<ReadResult> {
   const contentType = request.headers.get('content-type') || '';
 
   // Option 1: form upload
@@ -120,7 +127,7 @@ app.http('upload', {
   // (or as ?code=...). Running locally with `func start`, no key is needed.
   authLevel: 'function',
 
-  handler: async (request, context) => {
+  handler: async (request: HttpRequest, context: InvocationContext): Promise<HttpResponseInit> => {
     // ------------------------------------------------------------------------
     // Quick pre-check: reject obviously oversized uploads before reading them.
     // The Content-Length header is only a claim by the client, so the real
@@ -135,14 +142,14 @@ app.http('upload', {
     // ------------------------------------------------------------------------
     // Step 1: Read the image from the request
     // ------------------------------------------------------------------------
-    let image;
+    let image: ReadResult;
     try {
       image = await readImage(request);
     } catch (err) {
       // For example, a malformed multipart body.
-      return reply(400, { error: `Could not read request body: ${err.message}` });
+      return reply(400, { error: `Could not read request body: ${(err as Error).message}` });
     }
-    if (image.error) return reply(400, { error: image.error });
+    if ('error' in image) return reply(400, { error: image.error });
 
     const { buffer, originalName } = image;
 
@@ -170,14 +177,14 @@ app.http('upload', {
     // Step 4: Check image quality (resolution and blur)
     //
     // Runs before moderation, so low-quality images are rejected quickly
-    // without calling OpenAI. Rules and thresholds: see src/imageQuality.js.
+    // without calling OpenAI. Rules and thresholds: see src/imageQuality.ts.
     // ------------------------------------------------------------------------
-    let qualityCheck; // { ok: true/false, problems: [...], quality: { width, height, sharpness } }
+    let qualityCheck: Awaited<ReturnType<typeof checkQuality>>; // { ok, problems: [...], quality: { width, height, sharpness } }
     try {
       qualityCheck = await checkQuality(buffer);
     } catch (err) {
       // The bytes look like an image but can't be decoded (corrupt or truncated file).
-      return reply(422, { error: 'Image could not be decoded', detail: err.message });
+      return reply(422, { error: 'Image could not be decoded', detail: (err as Error).message });
     }
 
     if (!qualityCheck.ok) {
@@ -207,7 +214,7 @@ app.http('upload', {
 
     // --- 5a. Safety (OpenAI moderation) ---
     if (safety.status === 'rejected') {
-      const err = safety.reason;
+      const err = safety.reason as ServiceError;
       context.error('Moderation call failed', err);
 
       // HTTP 400 from OpenAI means the image itself was invalid
@@ -238,7 +245,7 @@ app.http('upload', {
 
     // --- 5b. Quality (Azure OpenAI vision model) ---
     if (aiQuality.status === 'rejected') {
-      const err = aiQuality.reason;
+      const err = aiQuality.reason as ServiceError;
       context.error('AI quality check failed', err);
 
       // Azure's own content filter refused the image. Moderation passed it,

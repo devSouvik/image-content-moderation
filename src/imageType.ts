@@ -18,13 +18,21 @@
  * ============================================================================
  */
 
-/**
- * Supported image formats.
- *   type  The real MIME type. Sent to OpenAI and saved as the stored file's Content-Type.
- *   ext   File extension used when naming the stored file.
- *   test  Returns true if the bytes match this format's signature.
- */
-const SIGNATURES = [
+/** A supported image format. */
+export interface ImageKind {
+  /** The real MIME type. Sent to OpenAI and saved as the stored file's Content-Type. */
+  type: 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp';
+  /** File extension used when naming the stored file. */
+  ext: string;
+}
+
+interface Signature extends ImageKind {
+  /** Returns true if the bytes match this format's signature. */
+  test: (b: Buffer) => boolean;
+}
+
+/** Supported image formats and how to recognise each one. */
+const SIGNATURES: Signature[] = [
   // JPEG: always starts with the bytes FF D8 FF
   { type: 'image/jpeg', ext: '.jpg', test: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
 
@@ -39,22 +47,20 @@ const SIGNATURES = [
 ];
 
 /** Human-readable list of supported formats, for error messages: "JPEG, PNG, GIF, WEBP". */
-const SUPPORTED_FORMATS = SIGNATURES.map((s) => s.type.replace('image/', '').toUpperCase()).join(', ');
+export const SUPPORTED_FORMATS = SIGNATURES.map((s) => s.type.replace('image/', '').toUpperCase()).join(', ');
 
 /**
  * Identify an image's real format from its bytes.
  *
- * @param {Buffer} buffer  The uploaded file.
- * @returns {{type: string, ext: string} | null}
- *          The matching format, e.g. { type: 'image/png', ext: '.png' },
+ * @param buffer  The uploaded file.
+ * @returns The matching format, e.g. { type: 'image/png', ext: '.png' },
  *          or null if the file is not a supported image.
  */
-function detectImageType (buffer) {
+export function detectImageType (buffer: Buffer | null | undefined): ImageKind | null {
   // The longest signature check (WEBP) needs the first 12 bytes.
   // Anything shorter cannot be a valid image.
   if (!buffer || buffer.length < 12) return null;
 
-  return SIGNATURES.find((format) => format.test(buffer)) || null;
+  const match = SIGNATURES.find((format) => format.test(buffer));
+  return match ? { type: match.type, ext: match.ext } : null;
 }
-
-module.exports = { detectImageType, SUPPORTED_FORMATS };

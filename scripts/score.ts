@@ -12,7 +12,7 @@
  *    - re-tune the thresholds (e.g. after OpenAI upgrades its model)
  *
  *  Usage:
- *    node scripts/score.js <image> [<image> ...]
+ *    npm run score -- <image> [<image> ...]
  *
  *  Example output:
  *    knife.png (image/png, 1261892 bytes)
@@ -26,24 +26,21 @@
  * ============================================================================
  */
 
-const fs = require('node:fs');
-const path = require('node:path');
+// Must be the first import: loads local.settings.json into process.env
+// before the app modules below read their settings.
+import './loadSettings';
 
-// Load the settings from local.settings.json into process.env.
-// This must happen BEFORE loading the moderation module, because it reads
-// its thresholds from process.env when it loads.
-const settings = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'local.settings.json'), 'utf8'));
-Object.assign(process.env, settings.Values);
-
-const { detectImageType } = require('../src/imageType');
-const { checkQuality } = require('../src/imageQuality');
-const { moderate } = require('../src/moderation');
-const { judgeQuality } = require('../src/llmQuality');
+import fs from 'node:fs';
+import path from 'node:path';
+import { detectImageType } from '../src/imageType';
+import { checkQuality } from '../src/imageQuality';
+import { moderate } from '../src/moderation';
+import { judgeQuality } from '../src/llmQuality';
 
 (async () => {
   const files = process.argv.slice(2);
   if (!files.length) {
-    console.error('Usage: node scripts/score.js <image> [<image> ...]');
+    console.error('Usage: npm run score -- <image> [<image> ...]');
     process.exit(1);
   }
 
@@ -60,7 +57,7 @@ const { judgeQuality } = require('../src/llmQuality');
     // The two AI checks (the endpoint's Step 5), run in parallel like the
     // endpoint does. They run even if the local check failed, so you can see
     // every result while tuning. Note: the AI quality call is billed.
-    const timed = async (fn) => { const t = Date.now(); const r = await fn(); return { r, ms: Date.now() - t }; };
+    const timed = async <T>(fn: () => Promise<T>) => { const t = Date.now(); const r = await fn(); return { r, ms: Date.now() - t }; };
     const [safety, aiQuality] = await Promise.allSettled([
       timed(() => moderate(buffer, kind.type)),
       timed(() => judgeQuality(buffer, kind.type)),

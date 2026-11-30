@@ -1,0 +1,17 @@
+{
+  // Type-checks everything (app code, tests, scripts). Emits nothing.
+  // The app itself is compiled with tsconfig.build.json.
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "nodenext",           // package.json has no "type": "module", so output is CommonJS
+    "moduleResolution": "nodenext",
+    "lib": ["ES2022"],
+    "types": ["node"],
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "noEmit": true
+  },
+  "include": ["src", "test", "scripts"]
+}
