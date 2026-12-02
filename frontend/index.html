@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Image upload</title>
+<!--
+  Test page for POST /api/upload (developer tool, not deployed with the function app).
+
+  - Sends the image as multipart/form-data in the field "file".
+  - Checks type and size in the browser first (the server checks again).
+  - Shows a loading screen while the server checks the image (can take 20-30 s
+    for large images), and a plain message for every error code.
+
+  The function key is typed into the page and kept only in this browser tab
+  (sessionStorage). Never hard-code it in a page served to real users: anyone
+  could read it. For production, call the API through your own backend or put
+  API Management / App Service authentication in front of it.
+
+  CORS: the Function App must allow this page's origin, see the README.
+-->
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: #f4f5f7; color: #1f2328;
+  }
+  main {
+    width: min(520px, 92vw); background: #fff; border-radius: 12px;
+    padding: 28px; box-shadow: 0 2px 12px rgba(0,0,0,.08);
+  }
+  h1 { margin: 0 0 4px; font-size: 1.35rem; }
+  .hint { margin: 0 0 20px; color: #656d76; font-size: .9rem; }
+  label { display: block; font-weight: 600; font-size: .85rem; margin: 14px 0 6px; }
+  input[type=text], input[type=password] {
+    width: 100%; padding: 9px 11px; border: 1px solid #d0d7de; border-radius: 8px; font: inherit;
+  }
+  details { margin-bottom: 8px; font-size: .9rem; }
+  summary { cursor: pointer; color: #656d76; }
+
+  .drop {
+    display: grid; place-items: center; text-align: center; gap: 6px;
+    min-height: 170px; padding: 16px; border: 2px dashed #d0d7de; border-radius: 10px;
+    cursor: pointer; color: #656d76; transition: border-color .15s, background .15s;
+  }
+  .drop:hover, .drop.over { border-color: #0969da; background: #f0f6ff; }
+  .drop img { max-width: 100%; max-height: 220px; border-radius: 6px; }
+  .drop input { display: none; }
+  .file-info { font-size: .85rem; color: #1f2328; }
+
+  button {
+    width: 100%; margin-top: 18px; padding: 11px; border: 0; border-radius: 8px;
+    background: #0969da; color: #fff; font: inherit; font-weight: 600; cursor: pointer;
+  }
+  button:disabled { background: #8c959f; cursor: not-allowed; }
+
+  .msg { margin-top: 18px; padding: 12px 14px; border-radius: 8px; font-size: .92rem; }
+  .msg[hidden] { display: none; }
+  .msg.error { background: #ffebe9; border: 1px solid #ff8182; color: #82071e; }
+  .msg.ok { background: #dafbe1; border: 1px solid #4ac26b; color: #116329; }
+  .msg strong { display: block; margin-bottom: 4px; }
+  .msg ul { margin: 6px 0 0; padding-left: 20px; }
+  .msg .meta { margin-top: 8px; font-size: .78rem; opacity: .8; word-break: break-all; }
+
+  .overlay {
+    position: fixed; inset: 0; display: grid; place-items: center;
+    background: rgba(255,255,255,.85); z-index: 10;
+  }
+  .overlay[hidden] { display: none; }
+  .overlay div { text-align: center; color: #1f2328; }
+  .spinner {
+    width: 44px; height: 44px; margin: 0 auto 14px; border-radius: 50%;
+    border: 4px solid #d0d7de; border-top-color: #0969da; animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Upload an image</h1>
+  <p class="hint">JPEG, PNG, GIF or WEBP, up to 15 MB. Each image is checked for safety and quality before it is saved.</p>
+
+  <details id="settings">
+    <summary>API settings</summary>
+    <label for="apiUrl">API URL</label>
+    <input id="apiUrl" type="text" value="http://localhost:7071/api/upload">
+    <label for="apiKey">Function key (not needed with <code>func start</code>)</label>
+    <input id="apiKey" type="password" autocomplete="off" placeholder="x-functions-key">
+  </details>
+
+  <form id="form" novalidate>
+    <label class="drop" id="drop">
+      <input id="file" type="file" accept="image/jpeg,image/png,image/gif,image/webp">
+      <span id="dropText">Click to choose an image, or drop it here</span>
+    </label>
+    <button id="submit" type="submit" disabled>Upload</button>
+  </form>
+
+  <div id="msg" class="msg" role="alert" hidden></div>
+</main>
+
+<div id="overlay" class="overlay" hidden>
+  <div>
+    <div class="spinner"></div>
+    <div><strong>Checking your image…</strong></div>
+    <div id="elapsed" style="font-size:.85rem;color:#656d76;margin-top:4px">This can take up to 30 seconds.</div>
+  </div>
+</div>
+
+<script>
+  const MAX_BYTES = 15 * 1024 * 1024;
+  const ALLOWED = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+  const TIMEOUT_MS = 90_000; // the server's two vision calls can take up to 45 s each
+
+  // Plain messages per error code (codes: src/errors/appError.ts).
+  const MESSAGES = {
+    INVALID_REQUEST: 'The upload could not be read. Please choose the file again.',
+    EMPTY_BODY: 'The file is empty.',
+    PAYLOAD_TOO_LARGE: 'The image is larger than 15 MB.',
+    UNSUPPORTED_MEDIA_TYPE: 'This file type is not supported. Use JPEG, PNG, GIF or WEBP.',
+    IMAGE_UNREADABLE: 'The image is corrupt or could not be processed.',
+    QUALITY_TOO_LOW: 'The image quality is too low.',
+    CONTENT_BLOCKED: 'This image is not allowed by our content policy.',
+    MODERATION_UNAVAILABLE: 'The safety check is unavailable right now. Please try again later.',
+    QUALITY_CHECK_UNAVAILABLE: 'The quality check is unavailable right now. Please try again later.',
+    STORAGE_UNAVAILABLE: 'The image passed all checks but could not be saved. Please try again later.',
+    INTERNAL_ERROR: 'Something went wrong on our side. Please try again later.',
+  };
+
+  // Readable names for categories and problems.
+  const LABELS = {
+    sexual: 'Sexual content', violence: 'Violence', 'violence/graphic': 'Graphic violence',
+    'self-harm': 'Self-harm', 'self-harm/intent': 'Self-harm', 'self-harm/instructions': 'Self-harm',
+    weapons: 'Weapons', injuries: 'Injuries or abuse', drugs: 'Drugs', tobacco: 'Tobacco or smoking',
+    alcohol: 'Alcohol', gambling: 'Gambling', rude_gestures: 'Rude gestures',
+    hate_symbols: 'Hate symbols', vulgar_text: 'Vulgar or abusive text',
+    'azure-content-filter': 'Restricted content',
+    blurry: 'Blurry', pixelated: 'Pixelated', upscaled: 'Enlarged from a small image',
+    compression_artifacts: 'Heavy compression artifacts', noisy: 'Too much noise or grain',
+    bad_exposure: 'Too dark or too bright',
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const fileInput = $('file'), drop = $('drop'), dropText = $('dropText');
+  const submit = $('submit'), msg = $('msg'), overlay = $('overlay'), elapsed = $('elapsed');
+  const apiUrl = $('apiUrl'), apiKey = $('apiKey');
+
+  // Default API: the local function app when the page runs locally, else Azure.
+  const LOCAL = ['localhost', '127.0.0.1', ''].includes(location.hostname);
+  if (!LOCAL) apiUrl.value = 'https://csafe-poc-func-igc47.azurewebsites.net/api/upload';
+
+  // Remember settings in this tab only.
+  apiUrl.value = sessionStorage.getItem('apiUrl') || apiUrl.value;
+  apiKey.value = sessionStorage.getItem('apiKey') || '';
+  apiUrl.addEventListener('change', () => sessionStorage.setItem('apiUrl', apiUrl.value.trim()));
+  apiKey.addEventListener('change', () => sessionStorage.setItem('apiKey', apiKey.value.trim()));
+
+  let selected = null;
+
+  function showMessage(kind, title, items = [], meta = '') {
+    msg.className = `msg ${kind}`;
+    msg.replaceChildren();
+    const t = document.createElement('strong');
+    t.textContent = title;
+    msg.append(t);
+    if (items.length) {
+      const ul = document.createElement('ul');
+      for (const text of items) {
+        const li = document.createElement('li');
+        li.textContent = text;
+        ul.append(li);
+      }
+      msg.append(ul);
+    }
+    if (meta) {
+      const m = document.createElement('div');
+      m.className = 'meta';
+      m.textContent = meta;
+      msg.append(m);
+    }
+    msg.hidden = false;
+  }
+
+  function clearMessage() { msg.hidden = true; }
+
+  // Check the file in the browser before sending it (the server checks again).
+  function validate(file) {
+    if (!file) return 'Please choose an image.';
+    if (!ALLOWED.includes(file.type)) return MESSAGES.UNSUPPORTED_MEDIA_TYPE;
+    if (file.size === 0) return MESSAGES.EMPTY_BODY;
+    if (file.size > MAX_BYTES) return `The image is ${(file.size / 1048576).toFixed(1)} MB. The limit is 15 MB.`;
+    return null;
+  }
+
+  function choose(file) {
+    clearMessage();
+    selected = null;
+    submit.disabled = true;
+    if (!file) return;
+
+    const problem = validate(file);
+    if (problem) {
+      dropText.textContent = 'Click to choose an image, or drop it here';
+      drop.querySelector('img')?.remove();
+      showMessage('error', problem);
+      return;
+    }
+
+    selected = file;
+    submit.disabled = false;
+    drop.querySelector('img')?.remove();
+    const img = document.createElement('img');
+    img.alt = 'Preview';
+    img.src = URL.createObjectURL(file);
+    img.onload = () => URL.revokeObjectURL(img.src);
+    drop.prepend(img);
+    dropText.innerHTML = '';
+    const info = document.createElement('span');
+    info.className = 'file-info';
+    info.textContent = `${file.name} · ${(file.size / 1024).toFixed(0)} KB · click to change`;
+    dropText.append(info);
+  }
+
+  fileInput.addEventListener('change', () => choose(fileInput.files[0]));
+  drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+  drop.addEventListener('drop', (e) => {
+    e.preventDefault();
+    drop.classList.remove('over');
+    choose(e.dataTransfer.files[0]);
+  });
+
+  // Turn an error response into a title and a list of reasons.
+  function describeError(status, body) {
+    const err = body?.error;
+    if (!err) {
+      if (status === 401) return { title: 'Not authorised. Check the function key in API settings.', items: [] };
+      return { title: `Unexpected response from the server (HTTP ${status}).`, items: [] };
+    }
+
+    const title = MESSAGES[err.code] || err.message || 'The upload failed.';
+    const d = err.details || {};
+    const items = [];
+
+    if (err.code === 'CONTENT_BLOCKED') {
+      const names = [...new Set((d.violations || []).map((v) => LABELS[v.category] || v.category))];
+      if (names.length) items.push(`Found: ${names.join(', ')}`);
+      if (d.reason) items.push(d.reason);
+    } else if (err.code === 'QUALITY_TOO_LOW') {
+      // Local check: full sentences. AI check: short codes, plus a reason.
+      for (const p of d.problems || []) items.push(LABELS[p] || p);
+      if (d.reason) items.push(d.reason);
+    }
+    return { title, items, meta: err.requestId ? `Request ID: ${err.requestId}` : '' };
+  }
+
+  function startLoading() {
+    overlay.hidden = false;
+    submit.disabled = true;
+    const started = Date.now();
+    const timer = setInterval(() => {
+      const s = Math.round((Date.now() - started) / 1000);
+      elapsed.textContent = `${s} s · this can take up to 30 seconds.`;
+    }, 1000);
+    return () => { clearInterval(timer); overlay.hidden = true; submit.disabled = !selected; };
+  }
+
+  $('form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    clearMessage();
+    const problem = validate(selected);
+    if (problem) return showMessage('error', problem);
+
+    const url = apiUrl.value.trim();
+    if (!url) { $('settings').open = true; return showMessage('error', 'Enter the API URL in API settings.'); }
+
+    const form = new FormData();
+    form.append('file', selected); // the field name must be "file"
+
+    const headers = {};
+    const key = apiKey.value.trim();
+    if (key) headers['x-functions-key'] = key;
+    // Do not set Content-Type: the browser adds it with the multipart boundary.
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    const stopLoading = startLoading();
+
+    try {
+      const res = await fetch(url, { method: 'POST', body: form, headers, signal: controller.signal });
+      const body = await res.json().catch(() => null);
+
+      if (res.status === 201) {
+        showMessage('ok', 'Image uploaded.', [
+          `Saved as ${body.blobName}`,
+          `${body.contentType}, ${(body.size / 1024).toFixed(0)} KB, ${body.quality?.width}×${body.quality?.height} px`,
+        ]);
+      } else {
+        const { title, items, meta } = describeError(res.status, body);
+        showMessage('error', title, items, meta);
+      }
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        showMessage('error', 'The server took too long to answer. Please try again.');
+      } else {
+        // fetch throws TypeError on network errors, and when CORS blocks the response.
+        showMessage('error', 'Could not reach the server.', [
+          'Check the API URL and your connection.',
+          'If the URL is right, the server may not allow this page (CORS).',
+        ]);
+      }
+    } finally {
+      clearTimeout(timeout);
+      stopLoading();
+    }
+  });
+</script>
+</body>
+</html>

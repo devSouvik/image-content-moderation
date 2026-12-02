@@ -39,6 +39,23 @@ function flag(name: string, fallback: boolean): boolean {
   return value === undefined ? fallback : value !== 'false';
 }
 
+/**
+ * Read a comma-separated list setting whose items must come from `allowed`.
+ * Not set or empty: all of `allowed`. The text "none": an empty list.
+ * Case and spaces are ignored. Any unknown item stops the app at startup.
+ */
+export function list<T extends string>(name: string, allowed: readonly T[]): T[] {
+  const value = text(name);
+  if (value === undefined) return [...allowed];
+  if (value.trim().toLowerCase() === 'none') return [];
+  const items = value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const unknown = items.filter((i) => !(allowed as readonly string[]).includes(i));
+  if (unknown.length) {
+    throw new Error(`Setting ${name} has unknown value(s) "${unknown.join(', ')}". Allowed: ${allowed.join(', ')}, or "none"`);
+  }
+  return [...new Set(items)] as T[];
+}
+
 const selfHarmThreshold = number('OPENAI_THRESHOLD_SELF_HARM', 0.3);
 
 export const config = {
@@ -95,5 +112,11 @@ export const config = {
     apiKey: text('QUALITY_AOAI_API_KEY'),
     /** Name of the vision model deployment. */
     deployment: text('QUALITY_AOAI_DEPLOYMENT', AI_QUALITY.DEFAULT_DEPLOYMENT)!,
+    /**
+     * Content found by the vision model that blocks an upload, e.g.
+     * "weapons,drugs,hate_symbols". Default: all of AI_QUALITY.CONTENT_FLAGS.
+     * "none" turns the content check's blocking off (the model still reports).
+     */
+    blockedContent: list('BLOCKED_CONTENT', AI_QUALITY.CONTENT_FLAGS),
   },
 } as const;

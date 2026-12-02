@@ -5,7 +5,8 @@
  * 1. The early, local steps (size, type, local quality): each failure ends
  *    in the right error code before any AI service is called.
  * 2. Every combination of the two parallel AI results (moderation x quality
- *    model): 4 x 6 = 24 cases, each checked against the expected outcome.
+ *    model): 4 x 8 = 32 cases, each checked against the expected outcome.
+ * 3. The vision model's content flags and the BLOCKED_CONTENT setting.
  */
 
 import test from 'node:test';
@@ -70,9 +71,12 @@ const safetyCases: Record<string, PromiseSettledResult<ModerationResult>> = {
   'error 429': failed(serviceError('rate limited', { status: 429 })),
 };
 
+const clean = { contentFlags: [], contentReason: '', visibleText: '' };
 const aiCases: Record<string, PromiseSettledResult<AiVerdict>> = {
-  acceptable: ok({ acceptable: true, problems: [], reason: 'fine' }),
-  rejected: ok({ acceptable: false, problems: ['pixelated'], reason: 'blocky' }),
+  acceptable: ok({ acceptable: true, problems: [], reason: 'fine', ...clean }),
+  rejected: ok({ acceptable: false, problems: ['pixelated'], reason: 'blocky', ...clean }),
+  'content flagged': ok({ acceptable: true, problems: [], reason: 'fine', contentFlags: ['weapons'], contentReason: 'a rifle', visibleText: '' }),
+  'flagged + low quality': ok({ acceptable: false, problems: ['blurry'], reason: 'soft', contentFlags: ['hate_symbols'], contentReason: 'a Nazi flag', visibleText: '' }),
   'content filter': failed(serviceError('filtered', { status: 400, code: 'content_filter' })),
   'input refused': failed(serviceError('Your input image may contain content that is not allowed by our content safety system.', { status: 400, code: 'content_policy_violation' })),
   'error 400': failed(serviceError('bad image', { status: 400 })),
@@ -89,6 +93,8 @@ const expected: Record<string, Record<string, string>> = {
   allowed: {
     acceptable: 'PASS',
     rejected: 'QUALITY_TOO_LOW',
+    'content flagged': 'CONTENT_BLOCKED',
+    'flagged + low quality': 'CONTENT_BLOCKED', // content is checked before quality
     'content filter': 'CONTENT_BLOCKED',
     'input refused': 'CONTENT_BLOCKED',
     'error 400': 'IMAGE_UNREADABLE',
@@ -100,6 +106,26 @@ const expected: Record<string, Record<string, string>> = {
 };
 
 const quality = { width: 800, height: 600, sharpness: 500 };
+
+test('content flag not in BLOCKED_CONTENT -> PASS (reported, not blocked)', async () => {
+  const alcohol = ok<AiVerdict>({ acceptable: true, problems: [], reason: 'fine', contentFlags: ['alcohol'], contentReason: 'beer', visibleText: '' });
+  assert.strictEqual(await outcome(() => checkAiQuality(alcohol, checkSafety(safetyCases.allowed), quality, ['weapons', 'drugs'])), 'PASS');
+  assert.strictEqual(await outcome(() => checkAiQuality(alcohol, checkSafety(safetyCases.allowed), quality, ['alcohol'])), 'CONTENT_BLOCKED');
+});
+
+test('content block lists each category with detectedBy "vision-model"', () => {
+  const both = ok<AiVerdict>({ acceptable: true, problems: [], reason: 'fine', contentFlags: ['drugs', 'vulgar_text'], contentReason: 'x', visibleText: 'abuse' });
+  try {
+    checkAiQuality(both, checkSafety(safetyCases.allowed), quality, ['drugs', 'vulgar_text']);
+    assert.fail('should have thrown');
+  } catch (err) {
+    assert.ok(err instanceof AppError);
+    assert.deepStrictEqual((err.details as { violations: unknown }).violations, [
+      { category: 'drugs', detectedBy: 'vision-model' },
+      { category: 'vulgar_text', detectedBy: 'vision-model' },
+    ]);
+  }
+});
 
 for (const [safetyName, safety] of Object.entries(safetyCases)) {
   for (const [aiName, ai] of Object.entries(aiCases)) {

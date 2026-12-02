@@ -118,8 +118,12 @@ export const MODERATION = {
   REQUEST_ID_HEADER: 'x-request-id',
   /** Input type that must appear in category_applied_input_types for every image category. */
   IMAGE_INPUT_TYPE: 'image',
-  /** Give up if OpenAI takes longer than this. */
-  TIMEOUT_MS: 15000,
+  /**
+   * Give up if OpenAI takes longer than this. A 14 MB image took 6.8 s alone,
+   * but over 15 s while the two vision calls upload the same image in
+   * parallel (measured 2026-12-01 from a local machine), hence 30 s.
+   */
+  TIMEOUT_MS: 30000,
   /** The categories OpenAI scores for images (the others are text-only). */
   IMAGE_CATEGORIES: ['sexual', 'violence', 'violence/graphic', 'self-harm', 'self-harm/intent', 'self-harm/instructions'],
   /** Shown as a violation's "threshold" when OpenAI's own verdict caused the block. */
@@ -135,19 +139,39 @@ export const AI_QUALITY = {
   DEFAULT_DEPLOYMENT: 'gpt-5.4-mini',
   /** Path of the Azure OpenAI v1 API, added to the resource's host. */
   V1_API_PATH: '/openai/v1/',
-  TIMEOUT_MS: 20000,
+  /**
+   * Per call. Measured 2026-12-01 on a 14 MB, 2200x2200 PNG: the quality call
+   * took 25 s and the content call 18 s (mostly uploading ~19 MB of base64),
+   * so the earlier 20 s limit failed large uploads. Small images take 2-4 s.
+   */
+  TIMEOUT_MS: 45000,
   /** One retry on network errors / 429 / 5xx, then fail closed. */
   MAX_RETRIES: 1,
-  /** The JSON answer is short; caps cost if the model rambles. */
+  /** Each JSON answer is short; caps cost if the model rambles. (The content answer holds up to 40 words of transcribed text.) */
   MAX_COMPLETION_TOKENS: 400,
-  /** "original": the model looks at the image at its real resolution. gpt-5.4 family only. */
+  /** Quality call: "original" makes the model look at the image at its real resolution, so pixel steps stay visible. gpt-5.4 family only. */
   IMAGE_DETAIL: 'original',
+  /**
+   * Content call: "high" is enough to recognise objects and read text, and
+   * costs fewer image tokens than "original" for large images. The image
+   * bytes are still sent unchanged.
+   */
+  CONTENT_IMAGE_DETAIL: 'high',
   /** The user message sent with the image. */
   USER_PROMPT: 'Check this image.',
-  /** Name of the JSON answer format (structured output). */
+  /** Names of the JSON answer formats (structured output). */
   RESPONSE_SCHEMA_NAME: 'image_quality',
+  CONTENT_SCHEMA_NAME: 'image_content',
   /** The problems the model may report. Fixed list, so results are easy to count and filter. */
   PROBLEMS: ['blurry', 'pixelated', 'upscaled', 'compression_artifacts', 'noisy', 'bad_exposure'],
+  /**
+   * Content the vision model checks for, on top of OpenAI moderation (which
+   * already covers sexual, violence, violence/graphic and self-harm).
+   * Which of these actually block an upload is set by BLOCKED_CONTENT (src/config.ts).
+   */
+  CONTENT_FLAGS: ['weapons', 'injuries', 'drugs', 'tobacco', 'alcohol', 'gambling', 'rude_gestures', 'hate_symbols', 'vulgar_text'],
+  /** Shown as a violation's "detectedBy" when the vision model's content check caused the block. */
+  CONTENT_DETECTED_BY: 'vision-model',
   /**
    * Error codes Azure OpenAI uses when its content filter steps in:
    *   content_policy_violation  the INPUT image was refused (HTTP 400, v1 API).

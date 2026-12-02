@@ -74,6 +74,8 @@ import { judgeQuality } from '../src/aiQuality';
     if (aiQuality.status === 'fulfilled') {
       const { r: v, ms } = aiQuality.value;
       console.log(`  ai quality: ${v.acceptable ? 'PASS' : 'FAIL'} (${ms} ms, ${v.tokens} tokens) [${v.problems.join(', ')}] ${v.reason}`);
+      console.log(`  ai content: ${v.contentFlags.length ? 'FLAGGED' : 'CLEAN'} [${v.contentFlags.join(', ')}] ${v.contentReason}`);
+      if (v.visibleText) console.log(`  text read: ${JSON.stringify(v.visibleText)}`);
     } else {
       console.log(`  ai quality: ERROR ${aiQuality.reason.message}`);
     }

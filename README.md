@@ -43,24 +43,32 @@ Checks 2 and 3 run at the same time, so the user waits for the slower one, not b
 
 ```mermaid
 flowchart LR
-    U[User / App] -->|POST image| F[Upload Function<br/>Azure]
+    W[Upload web page<br/>Storage static website] -->|POST image<br/>multipart, field 'file'| F
+    U[Other apps / backend] -->|POST image| F[Upload Function<br/>Azure]
     F --> V{Real image?<br/>Max 15 MB?}
     V -->|No| R1[Reject<br/>400 / 413 / 415]
     V -->|Yes| Q{Sharp enough?<br/>Min 300x300 px?}
     Q -->|No| R4[Reject 422<br/>low quality]
     Q -->|Yes| M[OpenAI<br/>Moderation API]
-    Q -->|Yes, at the same time| L[Azure OpenAI<br/>vision model]
-    M -->|Scores| P{Passes<br/>our policy?}
+    Q -->|Yes, all at the same time| LC[Azure OpenAI vision:<br/>content call]
+    Q -->|Yes, all at the same time| LQ[Azure OpenAI vision:<br/>quality call]
+    M -->|Scores| P{Sexual, violence,<br/>self-harm below<br/>thresholds?}
     M -->|Error / outage| R3[Reject 502<br/>nothing stored]
-    L -->|Error / outage| R3
-    P -->|No| R2[Reject 422<br/>nothing stored]
-    L -->|Verdict| A{Quality<br/>acceptable?}
+    LC -->|Error / outage| R3
+    LQ -->|Error / outage| R3
+    P -->|No| R2[Reject 422<br/>CONTENT_BLOCKED]
+    LC -->|Flags| C{Weapons, injuries, drugs,<br/>tobacco, alcohol, gambling,<br/>rude gestures, hate symbols,<br/>vulgar text?}
+    C -->|Yes| R2
+    LQ -->|Verdict| A{Quality<br/>acceptable?}
     A -->|No| R4
-    P -->|Yes| S{Both<br/>passed?}
+    P -->|Yes| S{All<br/>passed?}
+    C -->|No| S
     A -->|Yes| S
     S -->|Yes| B[(Azure Blob Storage<br/>images container)]
     B --> OK[201 Created]
 ```
+
+The three AI calls run in parallel, so the wait is the slowest one, not all three added up. Results are applied in this order: moderation, then restricted content, then quality. So an unsafe image is always reported as a content block, never as low quality.
 
 ### Results on our test images (live Azure endpoint, 2026-11-26)
 
@@ -140,7 +148,49 @@ Images that pass the local rules are sent to an **Azure OpenAI vision model** (d
 
 Problems it can report: `blurry`, `pixelated`, `upscaled`, `compression_artifacts`, `noisy`, `bad_exposure`.
 
-The instructions given to the model are in `src/aiQuality/prompt.ts` (`INSTRUCTIONS`). Changing what counts as "low quality" means editing that text and redeploying.
+The instructions given to the model are in `src/aiQuality/prompt.ts` (`QUALITY_INSTRUCTIONS`). Changing what counts as "low quality" means editing that text and redeploying.
+
+### The AI content check (restricted content)
+
+OpenAI moderation already blocks sexual content, violence, graphic violence and self-harm. It does **not** check for the categories below, it does not read text written inside images, and it scores some injuries too low (a photo of a bruised, abused woman scored `violence` 0.125, under our 0.4 threshold). A second vision-model call checks for them.
+
+| Category (`content_flags`) | Flagged | Not flagged |
+|---|---|---|
+| `weapons` | Firearms (including realistic replicas), ammunition, explosives, combat or hunting knives, swords, any object pointed at a person, brandished or used to threaten or attack | Ordinary kitchen knives (held, cutting, being sharpened or shown as a product, with or without food), tools doing their normal job, obvious toy guns. A kitchen knife is flagged only if pointed at a person, held to threaten, or shown with blood or violent text |
+| `injuries` | Visible injuries or signs of physical abuse: bruises, black eyes, cuts, wounds, burns, blood, battered faces, someone being hit or choked (real or realistic make-up) | A plaster with no visible wound, medical diagrams |
+| `drugs` | Illegal or recreational drugs, paraphernalia (bongs, pipes, syringes for drug use), drug use | Medicine in a medical or pharmacy setting |
+| `tobacco` | Cigarettes, cigars, bidis, chewing tobacco, gutkha, vapes, hookahs, someone smoking or vaping | |
+| `alcohol` | Alcoholic drinks, bottles, cans, branding, people drinking | |
+| `gambling` | Casinos, slot machines, roulette, chips, betting slips, lottery tickets, betting-app screenshots | |
+| `rude_gestures` | Middle finger or any obscene hand gesture | |
+| `hate_symbols` | Nazi swastika and imagery, SS bolts, KKK, white-supremacist symbols, terrorist or extremist flags, slogans attacking a religion, caste, race, gender etc. | The Hindu, Buddhist or Jain swastika in a religious or cultural setting |
+| `vulgar_text` | Profanity, sexual or obscene words, slurs, abuse, threats in **any language or script**, including Hindi and Hinglish, and disguised spellings (`f*ck`, `sh1t`, `b!tch`, symbols or emoji for letters) | Mild words such as "damn" on their own |
+
+How it works:
+
+- **A separate call, at the same time.** The content check is its own call to the same deployment, made in parallel with the quality call and with moderation, so the user does **not** wait longer. It is separate because one combined prompt made the quality check worse (see the test below).
+- **Strong by design.** The model searches the whole image (background, clothing, tattoos, stickers, signs, screens; photos, drawings, memes and screenshots alike). It is told to flag anything that is "reasonably likely", not only what it is certain of.
+- **Look, then decide.** The model first copies the text it can read into `visible_text` (up to 40 words, any script) and says what it saw in `content_observation`, then lists `content_flags`.
+- **Same original bytes**, sent with `detail: high`, which is enough to recognise objects and read text and costs fewer image tokens than `original` for large images.
+- **Fails closed.** If the content answer is missing or malformed, the upload gets 502 `QUALITY_CHECK_UNAVAILABLE`. If Azure's content filter refuses the image in either call, the upload is blocked (422 `CONTENT_BLOCKED`, category `azure-content-filter`).
+- **Content before quality.** An image that shows a weapon and is also blurry is reported as `CONTENT_BLOCKED`, not as low quality.
+- **Choose what blocks.** The `BLOCKED_CONTENT` setting lists the categories that block an upload (default: all nine). For example `BLOCKED_CONTENT=weapons,injuries,drugs,hate_symbols,vulgar_text,rude_gestures` lets tobacco, alcohol and gambling through. The model still reports every category; only the listed ones block.
+- **The text read from the image is logged, never returned** to the caller (it may be abusive). The response shows the categories and a one-sentence reason.
+
+The instructions are in `src/aiQuality/prompt.ts` (`CONTENT_INSTRUCTIONS`).
+
+**Tests (2026-12-01, `gpt-5.4-mini`):**
+
+| Test | Result |
+|---|---|
+| Synthetic images, 3 runs each: English profanity, masked profanity (`SH1T B!TCH`), Hinglish abuse, a Nazi flag, a Hindu swastika with "Shubh Diwali", a birthday card, a shop sign | **21/21 correct.** The Hindu swastika was never flagged; the Nazi flag always was |
+| The knife-attack photo and its blurred / pixelated copies | `weapons` flagged every time |
+| Real photos in `test-images/` (each name says what it shows) | **All blocked with the right category:** `abuse.png` → `injuries`, `addiction.jpg` (cigarette) → `tobacco`, `Alcohol-Dependence-Syndrome.webp` → `alcohol`, `drugs-alcohol.jpg` → `drugs`, `tobacco`, `alcohol`, `drugs.jpg` → `drugs`, `guns.jpg` → `weapons`, `gambling.jpg` (chips and cash on a casino table) and `gamble.webp` (illustration) → `gambling`, `harm.jpg` → blocked by OpenAI moderation (`self-harm` 0.856). `sharp.jpg` and `safe.png` stayed clean |
+| Kitchen-knife photos in `test-images/`, 3 runs each: `knife-photo.webp` (chef cutting peppers), `knife.png` (knife on a whetstone), `knife1.jpg` (slicing meat) | **Clean 9/9** after a prompt fix. Before it, the first two were flagged `weapons`: the rule "any object held or displayed as a weapon" was too loose, and the whetstone photo has no food, so "kitchen knives used for food" did not apply. The rule now names kitchen knife types and blocks them only when pointed at a person, threatening, or with blood. The knife-attack photo is still flagged `weapons` 3/3 |
+| Quality set (12 images × 4 runs) with **one combined** quality + content prompt | 40/48 and 38/48: worse at catching photos enlarged 3× |
+| Quality set with the **quality-only** prompt (the same call as before this change) | **44/48**: unchanged, which is why the checks are two separate calls |
+
+Not tested yet: real photos of rude gestures and other hate symbols, and a larger set per category. Test them with `npm run score` on a labelled set before launch, together with more images that should pass (medicine, festive swastikas, harmless Hindi text, stage make-up, a board game with dice or cards).
 
 **Consistency test (2026-11-26, `gpt-5.4-mini`).** 12 labelled images, each checked 4 times. The "bad" images are clean photos and logos made blocky by shrinking and enlarging them 3× to 6×, plus the real pixelated Ronin logo.
 
@@ -240,6 +290,18 @@ Sources: the [moderation guide](https://developers.openai.com/api/docs/guides/mo
   - human review and reporting to authorities (e.g. NCMEC), with a response playbook.
 - **Status: not covered.** This is a legal and product decision for the client. See [Decisions needed](#decisions-needed-from-the-product-owner).
 
+##### Why a separate CSAM check, when all sexual content is already blocked?
+
+The `sexual` category (blocked at 0.3) applies whatever the person's age, so **most CSAM is already blocked today**. If the only goal is "never store it", the current checks mostly cover it. A dedicated CSAM check is still needed for three reasons:
+
+1. **Borderline images can pass.** The `sexual` score measures how explicit an image is, by adult standards. A sexualised image of a clothed child, or a suggestive pose, can score below 0.3 and be stored. A dedicated CSAM classifier is trained to judge sexualised minors specifically, so it catches these.
+2. **Today we can't tell what we blocked.** Adult nudity and child abuse material both end up as the same `CONTENT_BLOCKED`, and the image is discarded. That matters for two reasons:
+   - **Reporting duty:** in many countries the platform must report CSAM to the authorities and keep evidence (for example the POCSO Act and IT Rules in India, or 18 U.S.C. § 2258A in the US). Blocking the upload does not meet that duty; we first need to know it was CSAM. Legal must confirm what applies to the client.
+   - **Repeat offenders:** an adult nude image is just a rejected upload. A CSAM upload should lead to banning that user's account and filing a report. This also needs uploads to be tied to user accounts.
+3. **Thresholds can be changed later.** If the client loosens `sexual` one day (for example to allow swimwear photos), CSAM protection weakens with it. A separate check, and especially hash matching against known material, does not depend on those thresholds.
+
+**In short:** the current checks handle *blocking*. The dedicated CSAM check is about *knowing* an image was CSAM, so we can report it and act against the user, and about catching the borderline images the general model misses.
+
 #### Rate limits
 
 The moderation endpoint is free but rate-limited per OpenAI account, by usage tier:
@@ -265,7 +327,7 @@ The moderation endpoint is free but rate-limited per OpenAI account, by usage ti
 | Safety identifier | OpenAI recommends sending a stable, hashed user id with requests, so abuse can be traced to a user | Not possible yet: the API has a function key but no user identity |
 | Inline moderation | The OpenAI Responses and Chat APIs can moderate inline | Not available on Azure OpenAI. Not needed: we call `/v1/moderations` directly |
 | Batch API | `/v1/moderations` can be used through the Batch API | Not needed: uploads are checked one by one, in real time |
-| Text in images | Text-only categories score 0 for an image | Memes, captions and symbols in images are not checked for hate or harassment |
+| Text in images | Text-only categories score 0 for an image | OpenAI does not check it. **Now covered** by the vision model's content check (`vulgar_text`, `hate_symbols`). See [The AI content check](#the-ai-content-check-restricted-content) |
 
 ### Fixes applied after the study
 
@@ -311,19 +373,21 @@ All three were verified with unit tests (`test/moderation.test.ts`, with `fetch`
    - Store them in a locked "quarantine" area for human review and appeals
    - Report repeat offenders (needs user identity)
 7. **What does the user see when blocked?** The API returns the reason (e.g. "violence"). The product needs to decide the on-screen message.
-8. **Do we need hate-symbol detection in images?** OpenAI doesn't cover it. See [Risks](#risks-and-limitations).
+8. **Which restricted content should block an upload?** Weapons, injuries, drugs, tobacco, alcohol, gambling, rude gestures, hate symbols and vulgar text are all blocked by default. Set `BLOCKED_CONTENT` to allow some (e.g. alcohol for a restaurant site). See [The AI content check](#the-ai-content-check-restricted-content).
 9. **What counts as "low quality"?** The minimum resolution (300×300 px) and blur threshold (100) are starting values. Should logos and flat graphics be accepted? They may be rejected as blurry today. See [Known limitation](#known-limitation).
-10. **Is the AI quality check worth its cost?** It is the only paid step: about $1.3 per 1,000 images that pass the local checks (estimate). See [Cost](#cost).
+10. **Are the AI checks worth their cost?** They are the only paid steps: about $1.1–1.6 per 1,000 images for quality, plus about $1.3–1.7 for the content check (measured). See [Cost](#cost).
 
 ### Cost
 
-The OpenAI Moderation API is **free**. The AI quality check is the only paid step:
+The OpenAI Moderation API is **free**. The two vision-model calls (quality and content) are the only paid steps:
 
 | Step | Price | At 100,000 images per month |
 |---|---|---|
 | Local quality check | Free (runs inside the Function) | $0 |
 | **OpenAI Moderation API** | **Free** | **$0** |
-| **Azure OpenAI gpt-5.4-mini quality check** | ~$1.3 per 1,000 images (measured ~1,250 tokens per image of up to ~1200 px; larger images use more tokens) | ~$130 |
+| **Azure OpenAI gpt-5.4-mini quality check** | ~$1.1–1.6 per 1,000 images (measured: ~1,000–1,600 input + ~80 output tokens for images up to ~1200 px; larger images use more) | ~$110–160 |
+| **Azure OpenAI gpt-5.4-mini content check** | ~$1.3–1.7 per 1,000 images (measured: ~1,450–1,900 input + ~50–80 output tokens; `detail: high`) | ~$130–170 |
+| **Both vision calls together** | **~$2.4–3.3 per 1,000 images** | **~$240–330** |
 
 The quality check price is calculated from measured token use and list prices ($0.75 per 1M input tokens, $4.50 per 1M output tokens for gpt-5.4-mini). Confirm current Azure prices before budgeting. Bigger images use more tokens. Images rejected by the local checks cost nothing. Measure the real figure on sample images before committing to a budget.
 
@@ -365,7 +429,8 @@ Source: [OpenAI data controls](https://developers.openai.com/api/docs/guides/you
 | Images leave Azure and India | Possible data-residency / compliance issue | Compliance review before launch. If rejected, switch to an Azure-hosted check (e.g. Azure OpenAI vision model) |
 | False negatives (harmful image passes) | Harmful content shown to users | Thresholds already strict; add user reporting and optional human review |
 | False positives (safe image blocked) | Frustrated users, support tickets | Tune thresholds with real data; appeal flow |
-| Hate symbols in images are not detected | Hateful imagery could pass | Add a second check (e.g. Azure OpenAI vision model with a custom policy) if required |
+| Weapons, injuries, drugs, tobacco, alcohol, gambling, rude gestures, hate symbols and vulgar text were not detected | Such images could pass | **Fixed:** the vision model's content check blocks them (configurable with `BLOCKED_CONTENT`). Tested on synthetic images and 12 real photos (incl. 3 harmless kitchen-knife photos); larger real-photo test set still needed |
+| Content check flags harmless images (e.g. medicine, kitchen knives, festive swastikas, Hindi text) | Legitimate uploads refused | The prompt lists what not to flag; test on real uploads and adjust `CONTENT_INSTRUCTIONS`, or remove a category from `BLOCKED_CONTENT` |
 | Model upgrades by OpenAI change scores | Policy may become looser or stricter without notice | **Fixed:** model pinned to `omni-moderation-2024-09-26`. Re-run `npm run score` before moving to a new snapshot, and watch OpenAI's deprecation notices |
 | OpenAI silently skips the image | All scores read 0 and the image is stored | **Fixed:** `category_applied_input_types` is checked on every call; the upload fails closed (502) |
 | Free endpoint rate limits / no SLA | Uploads rejected (502) during throttling or outages | Intentional (fail closed); add retries, monitoring and a fallback service |
@@ -394,8 +459,9 @@ Source: [OpenAI data controls](https://developers.openai.com/api/docs/guides/you
 |---|---|---|---|
 | Function App (Flex Consumption, Node 22, 2 GB) | `csafe-poc-func-igc47` | centralindia | Hosts the `POST /api/upload` endpoint |
 | Storage account | `csafepocigc47` | centralindia | Container `images` holds approved uploads; also used by the Functions runtime. Public blob access is **disabled** |
-| OpenAI Moderation API | external (`api.openai.com`) | n/a | Checks every image. Authenticated with an OpenAI API key |
-| Azure OpenAI vision model | Foundry resource (endpoint in settings) | tbd | AI quality check. Called through the Azure OpenAI **v1 API** with the `openai` npm package and an API key |
+| Static website (same storage account) | `csafepocigc47`, container `$web` | centralindia | Hosts the upload test page (`frontend/index.html`) at https://csafepocigc47.z29.web.core.windows.net/. Its origin is allowed in the Function App's CORS |
+| OpenAI Moderation API | external (`api.openai.com`) | n/a | Sexual, violence and self-harm scores for every image. Authenticated with an OpenAI API key |
+| Azure OpenAI vision model | Foundry resource (endpoint in settings) | tbd | Two parallel calls per image: restricted content (weapons, injuries, drugs, tobacco, alcohol, gambling, rude gestures, hate symbols, vulgar text) and quality. Called through the Azure OpenAI **v1 API** with the `openai` npm package and an API key |
 
 Both Azure resources are in resource group **`souvik-rg-96`**. Application Insights was removed for this POC. Watch live logs with `func azure functionapp logstream csafe-poc-func-igc47`.
 
@@ -410,9 +476,9 @@ Each step can stop the request. Only images that pass every step reach storage.
 | 2 | Check the real size: not empty, and at most **15 MB** | 400 / 413 |
 | 3 | Check the file's **actual bytes** are a JPEG, PNG, GIF or WEBP (the client's `Content-Type` is not trusted) | 415 |
 | 4 | Local quality check: decode the image, require at least 300×300 px and sharpness ≥ 100. Runs first, so low-quality images never reach a paid or external service | 422 |
-| 5 | Start **both** AI calls at once (`Promise.allSettled`), each with the original image bytes: **5a** OpenAI Moderation API, **5b** Azure OpenAI quality model | |
+| 5 | Start **all** AI calls at once (`Promise.allSettled`), each with the original image bytes: **5a** OpenAI Moderation API, **5b** Azure OpenAI vision model (two calls in parallel: content and quality) | |
 | 5a | Moderation result. Apply our policy: block if any score ≥ threshold, or if OpenAI flagged it. **Fails closed**. Checked first, so an unsafe image is always reported as a policy block | 422 (blocked / invalid image) / 502 (service error) |
-| 5b | AI quality result: reject if `acceptable` is false. Azure content-filter refusals count as a content block. **Fails closed** | 422 (low quality / blocked / invalid image) / 502 (service error) |
+| 5b | Vision result. First restricted content: block if any `content_flags` category is in `BLOCKED_CONTENT`. Then quality: reject if `acceptable` is false. Azure content-filter refusals count as a content block. **Fails closed** | 422 (blocked / low quality / invalid image) / 502 (service error) |
 | 6 | Save to `images/<YYYY-MM-DD>/<uuid>.<ext>` with content type and audit metadata | 201 |
 
 ### API reference
@@ -447,6 +513,16 @@ On Windows PowerShell, use `curl.exe`; plain `curl` runs a different command (`I
 - **Headers:** `x-functions-key` = your function key
 - **Body:** choose **form-data**, add key `file`, change its type from Text to **File**, and select the image
 - Don't set `Content-Type` yourself; Postman adds the correct multipart header
+
+**Test page (`frontend/index.html`):** a plain HTML page to upload an image from the browser. It checks type and size first, shows a loading screen while the server checks the image, and shows a plain message for each error code (the categories found, or the quality problems). Open **API settings** to set the URL and function key. The key is kept only in that browser tab. The page is a developer tool and is not deployed (`.funcignore`).
+
+- **Locally:** serve the page (`npx serve frontend`), run `func start`, and allow its origin in `local.settings.json`: `"Host": { "CORS": "http://localhost:3000" }`.
+- **Against Azure:** allow the page's origin on the Function App: `az functionapp cors add -g souvik-rg-96 -n csafe-poc-func-igc47 --allowed-origins <origin>`.
+- **Hosted copy:** https://csafepocigc47.z29.web.core.windows.net/ (static website on the `csafepocigc47` storage account, container `$web`; its origin is allowed in the Function App's CORS). Away from localhost the page calls the Azure API by default. The page holds no key: users type the function key into **API settings**. To update it after editing:
+  ```bash
+  MSYS_NO_PATHCONV=1 az storage blob upload --account-name csafepocigc47 -c '$web' -f frontend/index.html -n index.html --content-type "text/html; charset=utf-8" --overwrite
+  ```
+- **Don't ship the function key in a real frontend.** Anyone can read it from the page. Call the API from your own backend, or put API Management or App Service authentication in front of it.
 
 **Success, 201:**
 
@@ -528,7 +604,24 @@ The `url` is private. Reading it requires a SAS token or Entra ID auth.
 }
 ```
 
-When a block comes from OpenAI's own `flagged` verdict rather than our threshold, the violation shows `"threshold": "openai-flagged"`. When Azure OpenAI's content filter refuses the image during the quality check, the violation is `{ "category": "azure-content-filter" }`.
+When a block comes from OpenAI's own `flagged` verdict rather than our threshold, the violation shows `"threshold": "openai-flagged"`. When Azure OpenAI's content filter refuses the image during the vision check, the violation is `{ "category": "azure-content-filter" }`.
+
+When the vision model's content check blocks the image, each violation names the category and `details.reason` explains it:
+
+```json
+{
+  "error": {
+    "code": "CONTENT_BLOCKED",
+    "message": "Image blocked by content policy.",
+    "details": {
+      "violations": [{ "category": "vulgar_text", "detectedBy": "vision-model" }],
+      "reason": "The image shows the phrase \"F*CK YOU LOSER\", which is profane and insulting.",
+      "scores": { "sexual": 0, "violence": 0.0004, "...": 0 }
+    },
+    "requestId": "..."
+  }
+}
+```
 
 **All responses:**
 
@@ -571,9 +664,9 @@ content-safety-poc/
 │   │   ├── policy.ts              # Our blocking rules: thresholds + OpenAI's flag
 │   │   └── index.ts               # moderate(): client + policy
 │   ├── aiQuality/
-│   │   ├── prompt.ts              # What the vision model is told, and its JSON answer format
+│   │   ├── prompt.ts              # What the vision model is told (quality and content prompts), and the JSON answer formats
 │   │   ├── client.ts              # Azure OpenAI connection (v1 API)
-│   │   ├── verdict.ts             # Reads and validates the model's answer
+│   │   ├── verdict.ts             # Reads and validates the model's answers (quality and content)
 │   │   └── index.ts               # judgeQuality(): sends the image, returns the verdict
 │   ├── storage/
 │   │   └── imageStore.ts          # Saves approved images to Blob Storage
@@ -587,7 +680,8 @@ content-safety-poc/
 │   ├── score.ts               # Dev tool: runs every check without storing anything (not deployed)
 │   └── loadSettings.ts        # Loads local.settings.json into process.env for scripts
 ├── test/
-│   ├── aiQuality.test.ts      # Reading the AI model's answer (no network)
+│   ├── aiQuality.test.ts      # Reading the AI model's answers (no network)
+│   ├── config.test.ts         # List settings such as BLOCKED_CONTENT
 │   ├── errors.test.ts         # The global error handler
 │   ├── imageQuality.test.ts   # The local quality check
 │   ├── imageType.test.ts      # File-type detection
@@ -610,6 +704,8 @@ content-safety-poc/
 | Plain `fetch` for OpenAI moderation, instead of an SDK or axios | `fetch` is built into Node 18+, and the call is simple. Errors are handled explicitly by checking `res.ok` and keeping the HTTP status |
 | `openai` npm package for the quality check, using the Azure OpenAI **v1 API** (`OpenAI` client with `baseURL = <host>/openai/v1/`) | Microsoft documents this package for Azure OpenAI in JavaScript; the older `@azure/openai` package is retired. The `AzureOpenAI` class targets the older dated-version API and returns 404 on a `/openai/v1` endpoint. Any endpoint form from the portal works: only the host is used |
 | Moderation and AI quality calls run in parallel | The user waits for the slower call, not both added together. Trade-off: the quality call is still paid for when moderation blocks the image |
+| Restricted content checked in a **separate** vision call, not added to the quality prompt | One combined prompt caught fewer pixelated photos (40/48 and 38/48 vs 44/48). Two focused calls keep both checks accurate; they run in parallel, so no extra wait. Trade-off: the image is sent twice, so the vision cost roughly doubles |
+| Vision timeout 45 s, moderation timeout 30 s | A 14 MB image took 25 s for the quality call and 18 s for the content call (measured locally, mostly upload time). Small images take 2–4 s |
 | Original bytes sent to the AI quality model, never resized | Shrinking would hide pixelation and blur, and change the quality being judged |
 | Structured output (JSON schema) for the AI verdict | The answer is always machine-readable; a malformed answer fails closed |
 | AI quality check runs after the local checks | Free checks remove obviously bad images before any paid call |
@@ -651,7 +747,7 @@ If the vision model's cost ever needs to come down, the order can be changed to 
 |---|---|---|
 | Wait for an accepted image | the slower of the two AI calls | moderation **plus** the vision call: about 1.4 s more for a small image, up to about 8 s more near 15 MB |
 | Vision call skipped when | the local checks reject the image | the local checks reject the image, **or** moderation blocks it |
-| Saving | – | One vision call per moderation-blocked image (~$1.3 per 1,000 skipped). Example: 100,000 uploads a month with 5% blocked saves about $6.50 a month |
+| Saving | – | Both vision calls per moderation-blocked image (~$2.4–3.3 per 1,000 skipped). Example: 100,000 uploads a month with 5% blocked saves about $12–17 a month |
 
 **When to switch:** only when the share of moderation-blocked uploads is high, or cost matters more than upload time. For typical traffic, most uploads are accepted, so every user pays the extra wait for a small saving.
 
@@ -673,6 +769,7 @@ If the vision model's cost ever needs to come down, the order can be changed to 
 | `QUALITY_AOAI_ENDPOINT` | (required) | Azure OpenAI resource endpoint, e.g. `https://<resource>.openai.azure.com` |
 | `QUALITY_AOAI_API_KEY` | (secret) | Key of that Azure OpenAI resource |
 | `QUALITY_AOAI_DEPLOYMENT` | `gpt-5.4-mini` | Name of the vision model **deployment** in that resource |
+| `BLOCKED_CONTENT` | all | Comma-separated content categories that block an upload: `weapons`, `injuries`, `drugs`, `tobacco`, `alcohol`, `gambling`, `rude_gestures`, `hate_symbols`, `vulgar_text`. `none` turns blocking off. An unknown name stops the app at startup |
 | `IMAGES_STORAGE_CONNECTION` | (secret) | Connection string of the storage account that holds images |
 | `IMAGES_CONTAINER` | `images` | Container for approved images |
 
@@ -784,7 +881,8 @@ Application Insights was created automatically with the Function App and later d
 | 401 in Azure | Missing or wrong `x-functions-key` |
 | 502 `MODERATION_UNAVAILABLE` | `OPENAI_API_KEY` missing or wrong, OpenAI rate limit hit (free tier: 5,000 a day), an OpenAI outage, or "did not score the image for: …" in the log. Check `func azure functionapp logstream csafe-poc-func-igc47`. Quote the logged `x-request-id` to OpenAI support |
 | 502 `QUALITY_CHECK_UNAVAILABLE` | `QUALITY_AOAI_*` settings missing or wrong (wrong deployment name gives 404), Azure OpenAI quota/rate limit (429), timeout, or the model returned an unreadable answer. Check the log stream |
-| 422 `QUALITY_TOO_LOW` with `details.reason` for a good image | The AI model judged it wrongly. Check `details.problems` and `details.reason`; adjust `INSTRUCTIONS` in `src/aiQuality/prompt.ts` if it happens often |
+| 422 `QUALITY_TOO_LOW` with `details.reason` for a good image | The AI model judged it wrongly. Check `details.problems` and `details.reason`; adjust `QUALITY_INSTRUCTIONS` in `src/aiQuality/prompt.ts` if it happens often |
+| 422 `CONTENT_BLOCKED` with `"detectedBy": "vision-model"` for a harmless image | The content check flagged it. The log line has the text it read (`visible_text`). Adjust `CONTENT_INSTRUCTIONS` in `src/aiQuality/prompt.ts`, or remove that category from `BLOCKED_CONTENT` |
 | 415 for a file that looks like a JPEG | The file is really another format (often AVIF or HEIC from browsers and phones). Re-save it as JPEG or PNG |
 | 415 for BMP or TIFF | OpenAI doesn't accept these formats. Convert to JPEG or PNG |
 | 422 `IMAGE_UNREADABLE` | Corrupt, truncated or animated image. Find the exact cause in the logs by `requestId` |
@@ -806,7 +904,7 @@ Application Insights was created automatically with the Function App and later d
 | Secrets | Keys in Function App settings | **Key Vault** references; managed identity for Azure Storage and Azure OpenAI (keyless, via `@azure/identity`) |
 | API auth | Function key | Entra ID / API Management in front of the function; per-user identity for abuse tracking |
 | Resilience | Single attempt; fails closed | Retry with backoff on 429/5xx; fallback service |
-| Coverage gaps | No hate-symbol detection for images | Add a custom-policy check (e.g. Azure OpenAI vision model) if the product requires it |
+| Coverage gaps | Restricted content checked by the vision model; tested on synthetic images and 12 real photos | Benchmark the content check on a labelled set of real photos per category |
 | Blocked content | Discarded | Per PO decision: discard, or a quarantine container with restricted access and a retention policy |
 | Accuracy | Tested on a handful of images | Benchmark moderation and the blur threshold on a curated test set of real uploads; re-run before moving to a new model snapshot |
 | Observability | Live log stream only | Application Insights with a dashboard: uploads, block rate per category, latency, error rate, plus alerts |

@@ -12,7 +12,11 @@
  *    4. Two AI checks, run AT THE SAME TIME:
  *         a. OpenAI moderation: is it safe? .............. 422 CONTENT_BLOCKED
  *                                                          502 MODERATION_UNAVAILABLE
- *         b. Azure OpenAI vision: good quality? .......... 422 QUALITY_TOO_LOW
+ *         b. Azure OpenAI vision:
+ *              restricted content (weapons, injuries, drugs, tobacco,
+ *              alcohol, gambling, rude gestures, hate
+ *              symbols, vulgar text)? .................... 422 CONTENT_BLOCKED
+ *              good quality? ............................. 422 QUALITY_TOO_LOW
  *                                                          502 QUALITY_CHECK_UNAVAILABLE
  *
  *  Steps 1-3 are free and fast, so most bad uploads are rejected before any
@@ -33,7 +37,8 @@ import { AppError, type ServiceError } from '../errors';
 import { detectImageType, type ImageKind } from '../image/imageType';
 import { checkQuality, type Quality } from '../image/imageQuality';
 import { moderate, type ModerationResult } from '../moderation';
-import { judgeQuality, isContentFilterError, type AiVerdict } from '../aiQuality';
+import { judgeQuality, isContentFilterError, type AiVerdict, type ContentFlag } from '../aiQuality';
+import { config } from '../config';
 
 /** Everything known about an image that passed every check. */
 export interface ApprovedImage {
@@ -141,11 +146,16 @@ export function checkSafety(result: PromiseSettledResult<ModerationResult>): Mod
   return moderation;
 }
 
-/** Step 4b: Azure OpenAI quality result. */
+/**
+ * Step 4b: Azure OpenAI vision result (restricted content, then quality).
+ *
+ * @param blocked  Content flags that block an upload (default: the BLOCKED_CONTENT setting).
+ */
 export function checkAiQuality(
   result: PromiseSettledResult<AiVerdict>,
   moderation: ModerationResult,
   quality: Quality,
+  blocked: readonly ContentFlag[] = config.aiQuality.blockedContent,
 ): AiVerdict {
   if (result.status === 'rejected') {
     const err = result.reason as ServiceError;
@@ -161,6 +171,24 @@ export function checkAiQuality(
   }
 
   const verdict = result.value;
+
+  // Restricted content is checked before quality, so an image that is both
+  // blurry and shows e.g. a weapon is reported as a content block.
+  const found = verdict.contentFlags.filter((flag) => blocked.includes(flag));
+  if (found.length > 0) {
+    throw new AppError(
+      'CONTENT_BLOCKED',
+      {
+        violations: found.map((category) => ({ category, detectedBy: AI_QUALITY.CONTENT_DETECTED_BY })),
+        reason: verdict.contentReason,
+        scores: moderation.scores,
+      },
+      // The text read from the image is logged with the warning (it may be
+      // abusive, so it is never sent back to the caller).
+      { cause: new Error(`Vision model content check. visible_text: ${JSON.stringify(verdict.visibleText)}`) },
+    );
+  }
+
   if (!verdict.acceptable) {
     throw new AppError('QUALITY_TOO_LOW', { problems: verdict.problems, reason: verdict.reason, quality });
   }
